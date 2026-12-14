@@ -40,5 +40,14 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shijinke114514/dsh-tool-budget.git"
+  },
+  "homepage": "https://github.com/shijinke114514/dsh-tool-budget#readme",
+  "bugs": {
+    "url": "https://github.com/shijinke114514/dsh-tool-budget/issues"
+  },
+  "author": "shijinke114514"
 }
