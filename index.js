@@ -32,13 +32,16 @@
 /** The one tool this plugin registers. It is never hidden, so it is always a way back. */
 const GATE_TOOL = 'tool_budget'
 
+/** Sources that carry a human's own words; injected context never reaches the classifier. */
+const HUMAN_SOURCES = new Set(['user', 'im', 'schedule', 'retry'])
+
 /**
- * Message sources that carry an actual task instruction rather than injected
- * context (see MessageSourceMap). `agent-message` and `team-message` are how a
- * delegated prompt reaches a subagent, so they count: without them every
- * subagent would stay on the provisional tier forever.
+ * How a delegated prompt reaches a subagent. Read only for the session's FIRST
+ * classification: a delegation usually embeds instructions that mention tools,
+ * and classifying later context text would let a stray word ("office",
+ * "desktop") permanently widen the plan through the monotone union.
  */
-const HUMAN_SOURCES = new Set(['user', 'im', 'schedule', 'retry', 'agent-message', 'team-message'])
+const DELEGATION_SOURCES = new Set(['agent-message', 'team-message'])
 
 /** Ordered from cheapest to most capable. */
 const TIER_ORDER = ['minimal', 'standard', 'full']
@@ -74,7 +77,8 @@ const DEFAULT_GROUPS = {
     match: ['mcp__openmotion__*'],
     keywords: [
       '视频', '剪辑', '动画', '转场', '字幕', '短片', '影片', '成片', '视频模板',
-      'video', 'motion', 'timeline', 'film', 'trailer', 'subtitle',
+      '宣传片', '素材', '混剪', '片头', '片尾', '录屏', '剪成', '配乐',
+      'video', 'motion', 'timeline', 'film', 'trailer', 'subtitle', 'footage',
     ],
   },
   desktop: {
@@ -82,6 +86,7 @@ const DEFAULT_GROUPS = {
     match: ['windows_desktop', 'windows_mcp_doctor', 'mcp__windows__*'],
     keywords: [
       '截图', '桌面', '窗口', '剪贴板', '点击', '鼠标', '键盘',
+      '截个图', '点一下', '界面', '按钮',
       'screenshot', 'clipboard', 'desktop', 'click', 'window',
     ],
   },
@@ -188,8 +193,13 @@ const EFFORT_HIGH_PATTERNS = [
 
 /** Requests that warrant one step above the default. */
 const EFFORT_MEDIUM_PATTERNS = [
-  /多步|分几步|对比|方案|设计|规划|架构|迁移|重构|权衡|取舍|优化/,
+  // Anything that actually makes the agent do work. `low` is reserved for the
+  // trivial shapes below; a request that writes, fixes, searches or builds
+  // something needs at least one step of reasoning above the floor.
+  /多步|分几步|对比|方案|设计|规划|架构|迁移|重构|权衡|取舍|优化|审查|review/,
+  /写|实现|修改|改成|添加|删掉|删除|构建|搭建|修|报错|异常|测试|部署|安装|配置|升级|依赖|接口|数据库|脚本|函数|文件|目录|仓库|提交|合并|文档|报告|表格|幻灯片|整理|生成|搜索|查找|调研|分析|排查/,
   /multi.?step|compare|design|plan|architect|migrat|refactor|optimi|trade.?off/i,
+  /write|implement|fix|build|refactor|test|deploy|install|config|upgrade|depend|script|function|file|repo|commit|merge|document|report|search|analy/i,
 ]
 
 const DEFAULTS = {
@@ -199,12 +209,23 @@ const DEFAULTS = {
   tiers: DEFAULT_TIERS,
   neverHide: [],
   strictness: 'standard',
-  minSavingsTokens: 1500,
+  // Off by default. It was meant to avoid churn in tiny profiles, but a
+  // session created before the registry finishes registering tools reads as
+  // "saves almost nothing", flips the plan to full, and the monotone union
+  // then pins it there for the rest of the session. Opt in only if you know
+  // your tool catalog is always warm.
+  minSavingsTokens: 0,
   repeatLimit: 2,
   repeatExempt: DEFAULT_REPEAT_EXEMPT,
   reasoning: {
     mode: 'auto',
     defaultEffort: 'low',
+    minEffort: 'low',
+    // Off by default (`low` = no extra floor). deepseek-flash declares
+    // ["off","low","high","max"] — no `medium` — so a `medium` floor would map
+    // to `high` and make every tool-ish message expensive. Use `minEffort`
+    // instead when you want a hard floor.
+    toolFloor: 'low',
     judge: 'auto',
     judgeModel: '',
     maxJudgeTokens: 8,
@@ -263,6 +284,12 @@ function normalizeConfig(raw) {
     defaultEffort: EFFORT_ORDER.includes(reasoningInput.defaultEffort)
       ? reasoningInput.defaultEffort
       : DEFAULTS.reasoning.defaultEffort,
+    minEffort: EFFORT_ORDER.includes(reasoningInput.minEffort)
+      ? reasoningInput.minEffort
+      : DEFAULTS.reasoning.minEffort,
+    toolFloor: reasoningInput.toolFloor === null
+      ? null
+      : (EFFORT_ORDER.includes(reasoningInput.toolFloor) ? reasoningInput.toolFloor : DEFAULTS.reasoning.toolFloor),
     judge: ['auto', 'rules', 'off'].includes(reasoningInput.judge) ? reasoningInput.judge : DEFAULTS.reasoning.judge,
     judgeModel: typeof reasoningInput.judgeModel === 'string' ? reasoningInput.judgeModel : '',
     maxJudgeTokens: Number.isFinite(reasoningInput.maxJudgeTokens) && reasoningInput.maxJudgeTokens >= 1
@@ -326,17 +353,44 @@ function groupOf(name, matchers) {
 }
 
 /** Concatenate the text blocks of the messages a human actually wrote. */
-function humanText(messages) {
+/** Concatenate text blocks from messages whose source is in `sources`. */
+function textFrom(messages, sources) {
   const parts = []
   for (const message of Array.isArray(messages) ? messages : []) {
     const kind = message?.source?.kind
-    if (!HUMAN_SOURCES.has(kind)) continue
+    if (!sources.has(kind)) continue
     const content = Array.isArray(message?.content) ? message.content : []
     for (const block of content) {
-      if (block?.type === 'text' && typeof block.text === 'string' && block.text !== '') parts.push(block.text)
+      if (block?.type !== 'text' || typeof block.text !== 'string' || block.text === '') continue
+      // DSH injects runtime context and the skill catalog as `user`-role
+      // messages. They are not the user's words, and they list tool names
+      // ("office", "desktop", "search"), which would otherwise make every
+      // message look like a high-effort task that needs every tool group.
+      if (block.text.trimStart().startsWith('<system-reminder')) continue
+      parts.push(block.text)
     }
   }
   return parts.join('\n')
+}
+
+/** A human's own words only. */
+function humanText(messages) {
+  return textFrom(messages, HUMAN_SOURCES)
+}
+
+/**
+ * The task part of a delegated prompt.
+ *
+ * A delegation usually carries the task in its first paragraph and then a pile
+ * of instructions — which routinely name tools ("use web_search", "no desktop
+ * capture"). Feeding all of that to a keyword classifier lets those words widen
+ * the plan, so only the opening paragraph is trusted.
+ */
+function delegationText(messages) {
+  const raw = textFrom(messages, DELEGATION_SOURCES)
+  if (raw === '') return ''
+  const firstParagraph = raw.split(/\n\s*\n/)[0] ?? raw
+  return firstParagraph.slice(0, 400).trim()
 }
 
 /* ------------------------------------------------------------------ *
@@ -409,20 +463,44 @@ function ruleEffort(text, defaultEffort) {
   if (EFFORT_MEDIUM_PATTERNS.some((pattern) => pattern.test(trimmed)) || looksHeavy(trimmed)) {
     return { effort: 'medium', confident: true }
   }
+  // Short text that survived every check is small talk, and the rules can
+  // settle it without a second opinion.
+  if (trimmed.length <= 20) return { effort: defaultEffort, confident: true }
   return { effort: defaultEffort, confident: false }
 }
 
+/**
+ * Raise the chosen level to the tool floor when the message needs a tool group.
+ *
+ * A request that touches a tool group is real work even when no effort keyword
+ * matched, so it must not run on the lowest level. Pure chatter keeps the low
+ * default and stays cheap.
+ */
+function effortWithToolFloor(tier, verdict, config) {
+  const floor = config.reasoning.toolFloor
+  if (floor === null || floor === undefined) return tier
+  const needsTools = verdict.matched.length > 0 || verdict.tier !== 'minimal'
+  if (!needsTools) return tier
+  return EFFORT_ORDER.indexOf(tier) >= EFFORT_ORDER.indexOf(floor) ? tier : floor
+}
+
 /** The nearest declared effort, preferring to escalate over to de-escalate. */
-function pickEffort(wanted, declared) {
+function pickEffort(wanted, declared, floor) {
   const ids = declared.map((id) => String(id).toLowerCase())
-  const wantedIndex = EFFORT_ORDER.indexOf(wanted)
+  // A configured floor wins: never let a session sit below the level the user
+  // asked for as a minimum.
+  const floorIndex = floor === undefined ? -1 : EFFORT_ORDER.indexOf(floor)
+  const wantedIndex = Math.max(EFFORT_ORDER.indexOf(wanted), floorIndex)
   if (wantedIndex < 0) return undefined
-  if (ids.includes(wanted)) return declared[ids.indexOf(wanted)]
-  for (let step = 1; step < EFFORT_ORDER.length; step += 1) {
-    const above = EFFORT_ORDER[wantedIndex + step]
-    if (above !== undefined && ids.includes(above)) return declared[ids.indexOf(above)]
-    const below = EFFORT_ORDER[wantedIndex - step]
-    if (below !== undefined && ids.includes(below)) return declared[ids.indexOf(below)]
+  // Exact, then nearest at-or-above, then strictly above the floor. Searching
+  // downward would otherwise pick a level below the configured minimum.
+  for (let step = wantedIndex; step < EFFORT_ORDER.length; step += 1) {
+    const id = EFFORT_ORDER[step]
+    if (ids.includes(id)) return declared[ids.indexOf(id)]
+  }
+  for (let step = wantedIndex - 1; step > floorIndex; step -= 1) {
+    const id = EFFORT_ORDER[step]
+    if (ids.includes(id)) return declared[ids.indexOf(id)]
   }
   return undefined
 }
@@ -802,7 +880,11 @@ export function apply(ctx, rawConfig) {
     // Hiding costs a prompt-prefix re-write. When a plan would withhold less
     // than the threshold it does not pay for itself, so show everything and
     // keep the tool table stable instead of churning it for a rounding error.
-    if (config.minSavingsTokens > 0) {
+    //
+    // Only meaningful once the registry actually holds tools: reading an empty
+    // catalog would look like "saves nothing" and lock the session wide open
+    // forever, because the plan is monotone from then on.
+    if (config.minSavingsTokens > 0 && catalog().length >= 10) {
       let saved = 0
       for (const cost of plannedNames(next).values()) saved += cost
       if (saved > 0 && saved < config.minSavingsTokens) {
@@ -834,9 +916,17 @@ export function apply(ctx, rawConfig) {
   function attach(agent) {
     if (agent === null || typeof agent !== 'object') return
     live.add(agent)
-    // Warm the effort ladder now: resolving it is async and the per-message
-    // decision must stay synchronous.
-    void warmEfforts(agent)
+    // Warm the effort ladder now, then write the default. A session with no
+    // human text yet (every subagent session) would otherwise
+    // never write an effort at all. Apply the configured default so "default
+    // low" is true in every session, not just the ones a person typed into.
+    void warmEfforts(agent).then(() => {
+      try {
+        const s = states.get(agent)
+        if (s === undefined || s.mode === 'off') return
+        writeEffort(agent, s.forcedEffort ?? config.reasoning.defaultEffort, s.forcedEffort === undefined ? 'default' : 'forced')
+      } catch { /* fail open */ }
+    }).catch(() => {})
     const state = stateOf(agent)
     if (state.visible !== undefined) {
       reindex(agent)
@@ -951,10 +1041,31 @@ export function apply(ctx, rawConfig) {
   const effortCache = new Map()
   const effortKey = (selection) => `${selection.provider}\u0000${selection.model}`
 
+  /**
+   * This session's model route.
+   *
+   * `session.requestHeader()` only exists after the first model request, so a
+   * brand-new session (every subagent) would never resolve a route from it.
+   * `agent.model.current()` already answers before that, falling back to the
+   * route the agent was created with.
+   */
+  function selectionOf(agent) {
+    try {
+      const handle = agent?.model
+      const current = typeof handle?.current === 'function' ? handle.current() : undefined
+      if (typeof current?.provider === 'string' && typeof current?.model === 'string') return current
+    } catch { /* fall through */ }
+    try {
+      const header = agent?.session?.requestHeader?.()?.config
+      if (typeof header?.provider === 'string' && typeof header?.model === 'string') return header
+    } catch { /* no route */ }
+    return undefined
+  }
+
   async function warmEfforts(agent) {
     try {
-      const selection = agent?.session?.requestHeader?.()?.config
-      if (typeof selection?.provider !== 'string' || typeof selection?.model !== 'string') return
+      const selection = selectionOf(agent)
+      if (selection === undefined) return
       const key = effortKey(selection)
       if (effortCache.has(key)) return
       const info = await llmService()?.resolveModelInfo?.(selection.provider, selection.model)
@@ -975,15 +1086,29 @@ export function apply(ctx, rawConfig) {
     const state = states.get(agent)
     if (state === undefined || state.mode === 'off') return false
     try {
-      const selection = agent?.session?.requestHeader?.()?.config
-      if (typeof selection?.provider !== 'string' || typeof selection?.model !== 'string') return false
+      const selection = selectionOf(agent)
+      if (selection === undefined) return false
       const declared = effortCache.get(effortKey(selection))
       if (declared === undefined || declared.length === 0) return false
-      const chosen = pickEffort(tier, declared)
-      if (chosen === undefined) return false
       const handle = agent?.model
       if (typeof handle?.select !== 'function') return false
       const current = typeof handle.current === 'function' ? handle.current() : undefined
+
+      // Respect a level chosen outside this plugin — the user picking one in the
+      // composer. Overwriting it is the fastest way to make the feature hated.
+      if (source !== 'forced'
+        && state.effort !== undefined
+        && typeof current?.reasoningEffort === 'string'
+        && current.reasoningEffort !== state.effort) {
+        state.forcedEffort = current.reasoningEffort
+        state.effort = current.reasoningEffort
+        state.effortSource = 'user-pinned'
+        return false
+      }
+
+      const floor = state.forcedEffort === undefined ? config.reasoning.minEffort : undefined
+      const chosen = pickEffort(tier, declared, floor)
+      if (chosen === undefined) return false
       state.effort = chosen
       if (current?.reasoningEffort === chosen) return true
       handle.select({ provider: selection.provider, model: selection.model, reasoningEffort: chosen })
@@ -1001,8 +1126,8 @@ export function apply(ctx, rawConfig) {
     try {
       const state = states.get(agent)
       if (state === undefined) return
-      const selection = agent?.session?.requestHeader?.()?.config
-      if (typeof selection?.provider !== 'string') return
+      const selection = selectionOf(agent)
+      if (selection === undefined) return
       const declared = effortCache.get(effortKey(selection))
       if (declared === undefined || declared.length === 0) return
       const judged = await askJudge(text, selection, state)
@@ -1024,6 +1149,12 @@ export function apply(ctx, rawConfig) {
     if (agent === null || typeof agent !== 'object') return
     const state = stateOf(agent)
     let text = humanText(messages)
+    // A delegated prompt arrives wrapped ("Agent lead sent a message: …") with
+    // injected context appended to the same paragraph, so it cannot be trusted
+    // as task text: classifying it matched tool words from the context and the
+    // monotone union then widened the plan to every group. Subagent sessions
+    // stay on the conservative provisional tier and refine through the gate
+    // tool instead — predictable beats clever here.
     // A resumed session can start its turn without an inbox event, and then the
     // only human text this hook ever sees is empty. Fall back to the committed
     // log once per agent so the session is not stuck on the provisional tier.
@@ -1041,24 +1172,52 @@ export function apply(ctx, rawConfig) {
     //      effort rather than racing it.
     // Doing this the other way round lets a fully exposed tool table go out for
     // one turn, which is exactly the waste this plugin exists to remove.
+    // Classify first: the tool decision also decides the effort floor.
+    const verdict = classify(text, config, keywords)
     if (state.lastEffortText !== text) {
       state.lastEffortText = text
       const rule = ruleEffort(text, config.reasoning.defaultEffort)
-      const tier = state.forcedEffort ?? rule.effort
+      const tier = state.forcedEffort !== undefined
+        ? state.forcedEffort
+        : effortWithToolFloor(rule.effort, verdict, config)
       writeEffort(agent, tier, state.forcedEffort === undefined ? 'rule' : 'forced')
       if (state.forcedEffort === undefined
+        // Short messages are decided by the rules alone: asking a model about
+        // "你好呀" once produced `high`, which is worse than no second opinion.
+        && text.length >= 30
         && (config.reasoning.judge === 'model' || (config.reasoning.judge === 'auto' && !rule.confident))) {
         void refineWithJudge(agent, text)
       }
     }
     if (state.mode !== 'auto') return
-    const verdict = classify(text, config, keywords)
     state.reason = verdict.reason
+    // Track the topic groups of the previous message before overwriting them.
+    const previousTopics = state.topicGroups ?? new Set()
+    state.topicGroups = new Set(verdict.matched)
     if (!state.classified) {
       state.classified = true
       setPlan(agent, verdict.tier, verdict.keep)
     } else {
-      setPlan(agent, verdict.tier, verdict.keep, { monotone: true })
+      // Monotone growth alone ratchets the plan wide open in a real
+      // multi-topic conversation: one video request keeps the video group
+      // visible forever, so savings collapsed from 22.6k to 0.3k tokens in
+      // six turns during testing.
+      //
+      // A genuine topic switch — the new plan shares no group with the current
+      // one — may therefore narrow it. Continuations keep the monotone union,
+      // so a chatty follow-up never shrinks anything.
+      //
+      // The comparison uses TOPIC groups, never the baseline tier: every tier
+      // keeps the search baseline, so comparing full plans would call almost
+      // every new request an overlap and never switch.
+      const switched = verdict.keep.size > 0
+        && previousTopics.size > 0
+        && [...verdict.matched].every((group) => !previousTopics.has(group))
+      if (switched) {
+        setPlan(agent, verdict.tier, verdict.keep)
+      } else {
+        setPlan(agent, verdict.tier, verdict.keep, { monotone: true })
+      }
     }
   }
 
@@ -1140,17 +1299,20 @@ export function apply(ctx, rawConfig) {
           const forced = typeof args?.effort === 'string' && EFFORT_ORDER.includes(args.effort) ? args.effort : undefined
           let revealed = []
           if (state !== undefined && state.visible !== undefined) {
-            const grown = new Set(state.visible)
+            let revealedNow = []
+            // An explicit tier is authoritative and may SHRINK the plan, unlike
+            // the classifier's monotone growth. Without this a session that had
+            // already widened could never be narrowed again.
             if (requested !== undefined && TIER_ORDER.includes(requested)) {
-              for (const group of config.tiers[requested] ?? []) grown.add(group)
+              const target = new Set(config.tiers[requested] ?? [])
+              revealedNow = [...target].filter((group) => !state.visible.has(group))
+              setPlan(agent, requested, target)
             }
+            const grown = new Set(state.visible)
             for (const group of requestedGroups) if (config.groupKeys.includes(group)) grown.add(group)
-            revealed = [...grown].filter((group) => !state.visible.has(group))
-            if (revealed.length > 0) {
-              // The model may raise its own budget but never lower it: shrinking
-              // the set invalidates the provider's prefix cache.
-              setPlan(agent, labelFor(grown, config), grown, { monotone: true })
-            }
+            const added = [...grown].filter((group) => !state.visible.has(group))
+            if (added.length > 0) setPlan(agent, labelFor(grown, config), grown, { monotone: true })
+            revealed = [...new Set([...revealedNow, ...added])]
           }
           const keep = state?.visible ?? new Set(config.tiers[config.initialTier] ?? [])
           const summary = reportFor(agent, keep)
@@ -1246,6 +1408,17 @@ export function apply(ctx, rawConfig) {
         if (tracked !== undefined) {
           tracked.steps += 1
           tracked.savedTokens += tracked.hiddenTokens ?? 0
+          // A session whose route was not resolvable at attach time gets another
+          // chance here: the route is definitely known by the first step.
+          if (tracked.effort === undefined && payload?.agent !== undefined) {
+            void warmEfforts(payload.agent).then(() => {
+              try {
+                if (tracked.effort !== undefined) return
+                writeEffort(payload.agent, tracked.forcedEffort ?? config.reasoning.defaultEffort,
+                  tracked.forcedEffort === undefined ? 'default' : 'forced')
+              } catch { /* fail open */ }
+            }).catch(() => {})
+          }
         }
         observe(payload?.agent, payload?.messages)
       } catch (error) {
@@ -1453,6 +1626,7 @@ export const __testing = {
   looksToolFree,
   ruleEffort,
   pickEffort,
+  effortWithToolFloor,
   TIER_ORDER,
   EFFORT_ORDER,
 }
