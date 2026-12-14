@@ -1,6 +1,6 @@
 {
   "name": "dsh-tool-budget",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Estimates task difficulty from the user's own words and hides the tool groups a session does not need, so their schemas stop costing prompt tokens on every request.",
@@ -17,6 +17,7 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "engines": {
