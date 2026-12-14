@@ -179,28 +179,58 @@ const DEFAULT_REPEAT_EXEMPT = [
  */
 const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'max']
 
-/** Requests that justify the top of whatever ladder the model offers. */
-const EFFORT_MAX_PATTERNS = [
-  /数学证明|形式化|反证|归纳法|多跳推理|算法正确性|复杂度证明|密码学|定理|公理/,
-  /formal proof|theorem|induction proof|multi.?hop|derivation of|correctness of/i,
+/**
+ * Structure-based effort scoring.
+ *
+ * Evidence, not intuition: [The Reasoning Tax, arXiv 2608.26235] finds that
+ * task STRUCTURE predicts the value of extra thinking far better than nominal
+ * difficulty — sequential inference chains (proofs, algorithm derivation,
+ * competitive-programming-style code) gain; knowledge recall loses even when
+ * the question is hard. [When More Thinking Hurts, Findings of ACL 2026] adds
+ * that the marginal return turns negative at high budgets: overthinking can
+ * talk a model out of an answer it already had right.
+ *
+ * So this scores the SHAPE of the request instead of its vocabulary:
+ *   inference chain > code generation > causal debugging > design > plain edit
+ * and explicitly demotes knowledge recall, which must not escalate just
+ * because the topic sounds deep.
+ */
+const STRUCTURE_SIGNALS = [
+  {
+    // Sequential inference chain: the highest measured marginal value.
+    weight: 3,
+    test: /证明|推导|推演|归纳|反证|形式化|正确性|复杂度分析|算法复杂度|多跳|逐步推理|凭什么|prove|derive|induction|proof|multi.?step|step by step|walk me through/i,
+  },
+  {
+    // Code generation / algorithm work (LiveCodeBench-like).
+    weight: 2,
+    test: /实现|写(个|一个)?\s*(代码|函数|脚本|程序|插件)|算法|数据结构|重构|单元测试|集成测试|接口设计|数据库设计|SQL\s*(查询|优化|语句|索引)|性能调优|优化到|并发控制/,
+  },
+  {
+    // Causal debugging chain: hypothesis, evidence, elimination.
+    weight: 2,
+    test: /根因|定位|排查|竞态|死锁|内存泄漏|复现|崩溃|报错|异常|超时|失败|跑不通|跑不起来|为什么.*(崩|挂|慢)|cannot find|not found|error:|exception|root cause|diagnos|deadlock|race condition|memory leak/i,
+  },
+  {
+    // Planning and trade-offs: real, but cheaper than a chain of inference.
+    weight: 1,
+    test: /架构|设计|取舍|权衡|方案|对比|选型|迁移|分布式|微服务|限流|熔断|一致性|architect|trade.?off|design of|migrat/i,
+  },
+  {
+    // Ordinary but real work: editing, tooling, fetching, writing documents.
+    // Not hard, but not chatter either — it keeps the session off the floor.
+    weight: 1,
+    test: /修|改成|改动|改一下|添加|删除|删掉|构建|搭建|安装|配置|升级|依赖|部署|提交|合并|审查|review|diff|文档|报告|表格|幻灯片|整理|生成|搜索|查找|调研|分析|函数|抽成|提取|抽象|合并成/i,
+  },
+  {
+    // Knowledge recall: LOW marginal value even when the topic is hard.
+    weight: -2,
+    test: /是什么|什么是|的定义|定义是|解释一下|区别(是|在哪)?|原理是什么|怎么用|如何理解|是谁|历史上|what is |define |difference between/i,
+  },
 ]
 
-/** Requests that clearly need more than the default effort. */
-const EFFORT_HIGH_PATTERNS = [
-  /根因|证明|推导|为什么(会|要)|疑难|排查|定位|性能瓶颈|复杂度|竞态|死锁|内存泄漏|莫名其妙的/,
-  /root cause|prove |derive |diagnos|bottleneck|race condition|deadlock|memory leak|why does/i,
-]
-
-/** Requests that warrant one step above the default. */
-const EFFORT_MEDIUM_PATTERNS = [
-  // Anything that actually makes the agent do work. `low` is reserved for the
-  // trivial shapes below; a request that writes, fixes, searches or builds
-  // something needs at least one step of reasoning above the floor.
-  /多步|分几步|对比|方案|设计|规划|架构|迁移|重构|权衡|取舍|优化|审查|review/,
-  /写|实现|修改|改成|添加|删掉|删除|构建|搭建|修|报错|异常|测试|部署|安装|配置|升级|依赖|接口|数据库|脚本|函数|文件|目录|仓库|提交|合并|文档|报告|表格|幻灯片|整理|生成|搜索|查找|调研|分析|排查/,
-  /multi.?step|compare|design|plan|architect|migrat|refactor|optimi|trade.?off/i,
-  /write|implement|fix|build|refactor|test|deploy|install|config|upgrade|depend|script|function|file|repo|commit|merge|document|report|search|analy/i,
-]
+/** Connecting words that reveal several sub-tasks in one request (GAIA L2/L3). */
+const MULTI_PART = /并且|然后|同时|另外|以及|接着|还要|再帮我|顺便|\n\s*\d[.、)]/g
 
 const DEFAULTS = {
   mode: 'auto',
@@ -458,15 +488,38 @@ function classify(text, config, keywords) {
 function ruleEffort(text, defaultEffort) {
   const trimmed = typeof text === 'string' ? text.trim() : ''
   if (trimmed === '' || looksToolFree(trimmed)) return { effort: defaultEffort, confident: true }
-  if (EFFORT_MAX_PATTERNS.some((pattern) => pattern.test(trimmed))) return { effort: 'max', confident: true }
-  if (EFFORT_HIGH_PATTERNS.some((pattern) => pattern.test(trimmed))) return { effort: 'high', confident: true }
-  if (EFFORT_MEDIUM_PATTERNS.some((pattern) => pattern.test(trimmed)) || looksHeavy(trimmed)) {
-    return { effort: 'medium', confident: true }
+
+  let score = 0
+  let inference = false
+  for (const signal of STRUCTURE_SIGNALS) {
+    if (!signal.test.test(trimmed)) continue
+    // Knowledge-recall demotion only applies to a request that is ONLY recall.
+    // "这个内存泄漏的根因是什么？帮我排查定位" contains 是什么 but is a real
+    // debugging chain, and must not be pushed down by that phrase.
+    if (signal.weight < 0 && score > 0) continue
+    score += signal.weight
+    if (signal.weight === 3) inference = true
   }
-  // Short text that survived every check is small talk, and the rules can
-  // settle it without a second opinion.
-  if (trimmed.length <= 20) return { effort: defaultEffort, confident: true }
-  return { effort: defaultEffort, confident: false }
+  // Several sub-tasks in one request: GAIA calls this Level 2+, and it needs
+  // planning across parts rather than one answer.
+  const parts = (trimmed.match(MULTI_PART) ?? []).length
+  if (parts >= 2 || (trimmed.length >= 200 && score > 0)) score += 1
+  // A very long single request is rarely a one-liner.
+  if (trimmed.length >= 400) score += 1
+
+  // A pure inference chain is the highest-value class there is, so it reaches
+  // the top level once it is really about proving/deriving something. "证明一下
+  // 这个配置对不对" stays one rung lower.
+  // The qualifier must be something BESIDES the proof verb itself: "证明" is the
+  // trigger, so listing it here would make every proof request qualify.
+  const qualifiedProof = inference && /定理|算法|最优|正确性|复杂度|不等式|归纳|反证|形式化|数学|洛伦兹|推导|theorem|correctness/i.test(trimmed)
+  const effort = score >= 5 || (score >= 3 && qualifiedProof)
+    ? 'max'
+    : score >= 2 ? 'high' : score >= 1 ? 'medium' : defaultEffort
+  // Confident when the structure is clearly lopsided in either direction; an
+  // ambiguous mid-length text still goes to the small judge.
+  const confident = score >= 2 || score <= -1 || trimmed.length <= 20
+  return { effort, confident }
 }
 
 /**
