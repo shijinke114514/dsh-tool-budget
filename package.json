@@ -1,0 +1,44 @@
+{
+  "name": "dsh-tool-budget",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Estimates task difficulty from the user's own words and hides the tool groups a session does not need, so their schemas stop costing prompt tokens on every request.",
+  "license": "MIT",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis-plugin",
+    "token",
+    "context",
+    "tools",
+    "prompt-cache",
+    "省 token",
+    "上下文",
+    "工具",
+    "按需加载"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
