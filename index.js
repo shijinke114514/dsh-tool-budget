@@ -29,8 +29,43 @@
  * can raise its own budget; the user can pin one with `/toolbudget`.
  */
 
+import { homedir } from 'node:os'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
 /** The one tool this plugin registers. It is never hidden, so it is always a way back. */
 const GATE_TOOL = 'tool_budget'
+
+/**
+ * Where the sidebar switch keeps its position. A plugin-owned file, not the
+ * user's cordis.patch.yml: this is a runtime preference, not composition.
+ * `DSH_TOOL_BUDGET_SETTINGS_FILE` exists so tests never touch the real file.
+ */
+function autoSettingsFile() {
+  const override = typeof process.env.DSH_TOOL_BUDGET_SETTINGS_FILE === 'string'
+    ? process.env.DSH_TOOL_BUDGET_SETTINGS_FILE
+    : ''
+  return override !== '' ? override : join(homedir(), '.dsh', 'storages', 'tool-budget', 'settings.json')
+}
+
+/** `undefined` means "never switched": the config default applies. */
+function readAutoPreference() {
+  try {
+    const parsed = JSON.parse(readFileSync(autoSettingsFile(), 'utf8'))
+    if (typeof parsed?.autoReasoning === 'boolean') return parsed.autoReasoning
+  } catch { /* first run: no file yet */ }
+  return undefined
+}
+
+function writeAutoPreference(value) {
+  try {
+    mkdirSync(dirname(autoSettingsFile()), { recursive: true })
+    writeFileSync(autoSettingsFile(), `${JSON.stringify({ autoReasoning: value }, null, 2)}\n`, 'utf8')
+    return true
+  } catch {
+    return false
+  }
+}
 
 /** Sources that carry a human's own words; injected context never reaches the classifier. */
 const HUMAN_SOURCES = new Set(['user', 'im', 'schedule', 'retry'])
@@ -247,8 +282,16 @@ const DEFAULTS = {
   minSavingsTokens: 0,
   repeatLimit: 2,
   repeatExempt: DEFAULT_REPEAT_EXEMPT,
+  // Let the plugin pick the conversation mode (agent preset) for a session's
+  // first message. Gated by the same auto-reasoning switch at runtime.
+  autoPreset: true,
   reasoning: {
     mode: 'auto',
+    // Whether the plugin may choose the reasoning level at all. The sidebar
+    // switch writes its position to a plugin-owned file; this is the default
+    // until someone flips it. On = the plugin decides every message and
+    // overwrites whatever the composer had; off = it never writes an effort.
+    autoSelect: true,
     defaultEffort: 'low',
     minEffort: 'low',
     // Off by default (`low` = no extra floor). deepseek-flash declares
@@ -311,6 +354,7 @@ function normalizeConfig(raw) {
   const reasoningInput = input.reasoning && typeof input.reasoning === 'object' ? input.reasoning : {}
   const reasoning = {
     mode: ['auto', 'off'].includes(reasoningInput.mode) ? reasoningInput.mode : DEFAULTS.reasoning.mode,
+    autoSelect: reasoningInput.autoSelect !== false,
     defaultEffort: EFFORT_ORDER.includes(reasoningInput.defaultEffort)
       ? reasoningInput.defaultEffort
       : DEFAULTS.reasoning.defaultEffort,
@@ -343,6 +387,7 @@ function normalizeConfig(raw) {
       ? input.repeatExempt.filter((name) => typeof name === 'string')
       : [...DEFAULT_REPEAT_EXEMPT],
     reasoning,
+    autoPreset: input.autoPreset !== false,
     log: input.log === true,
   }
 }
@@ -523,6 +568,57 @@ function ruleEffort(text, defaultEffort) {
 }
 
 /**
+ * Pick the conversation MODE (a DSH agent preset) from the message.
+ *
+ * A preset is the agent's whole composition — its tools, prompt sections and
+ * plugins. DSH lets a session change preset only before its first turn (the
+ * registry locks it afterwards), so the plugin decides once, on the first
+ * message: after the reasoning level, before the tool plan.
+ *
+ * Returns one of the preset ids that ship with DSH, or `undefined` to leave
+ * the current one alone.
+ */
+function choosePreset(text, verdict, rule) {
+  const trimmed = typeof text === 'string' ? text.trim() : ''
+  if (trimmed === '') return undefined
+
+  // 创造模式 (cordis): customising DSH itself — plugins, presets, themes, skills.
+  if (/创造模式|creator mode|creation mode/i.test(trimmed)
+    || /(?:写|做|开发|创建|新建|加|添加|改|修改|优化|扩展).{0,12}(?:dsh|deepseek harness)?.{0,6}(?:插件|预设|preset|主题|皮肤|技能|skill|命令|指令|command)/i.test(trimmed)
+    || /(?:dsh|deepseek harness).{0,10}(?:插件|plugin|preset|预设|主题|theme|技能|skill|命令|command)/i.test(trimmed)
+    || /(?:写|做|开发|编写).{0,4}(?:一个|个)?插件/i.test(trimmed)) {
+    return { id: 'cordis', why: 'DSH 定制 / 插件开发' }
+  }
+
+  // OPS (PTC): the ops_* tool face registered by dsh-ops.
+  if (/\bdsh[- ]?ops\b|\bops[- ]?ptc\b|\bops_\w+|OPS\s*\(PTC\)|OPS\s*模式/i.test(trimmed)) {
+    return { id: 'ops-ptc', why: 'OPS 工具面' }
+  }
+
+  // Explicit request for the baseline mode.
+  if (/极简模式|minimal\s*(?:模式|mode)/i.test(trimmed)) return { id: 'minimal', why: '点名极简模式' }
+
+  // PTC: bulk tool calls whose results are then filtered / counted / merged.
+  if (/批量|批处理|遍历|逐[个条行]|每一[个条]|全部文件|所有文件|整个目录|一大堆|大量|汇总|去重|统计|筛选|聚合|归类|逐一/.test(trimmed)
+    || /(?:抓取|爬取|读取|扫描|处理|检查).{0,8}(?:所有|全部|多个|几十|上百|上千)/.test(trimmed)
+    || /\b(?:batch|bulk|scrape all|crawl|aggregate|dedup)\b/i.test(trimmed)) {
+    return { id: 'ptc', why: '批量工具调用 / 数据汇总' }
+  }
+
+  // 聊天模式: a knowledge question or small talk — low effort and nothing
+  // beyond the search group (chat keeps web search). "把这段话翻译成英文：
+  // 今天天气很好" matches 'search' only because of the word 天气; it is still
+  // a chat request, while "看看那个窗口" (desktop group) is not.
+  if ((rule === undefined || rule.effort === 'low')
+    && (verdict === undefined || verdict === null
+      || (verdict.matched ?? []).every((group) => group === 'search'))) {
+    return { id: 'chat', why: '聊天 / 知识问答，无需文件与终端' }
+  }
+
+  return { id: 'standard', why: '默认工作模式' }
+}
+
+/**
  * Raise the chosen level to the tool floor when the message needs a tool group.
  *
  * A request that touches a tool group is real work even when no effort keyword
@@ -605,6 +701,11 @@ export function apply(ctx, rawConfig) {
 
   const matchers = buildMatchers(config)
   const keywords = buildKeywords(config)
+
+  // Runtime position of the sidebar switch. A saved value wins over the config
+  // default so the choice survives plugin reloads and app restarts.
+  const savedAuto = readAutoPreference()
+  let autoReasoning = savedAuto === undefined ? config.reasoning.autoSelect !== false : savedAuto
 
   /** Per-agent gate state. Weak so a disposed agent is never a leak. */
   const states = new WeakMap()
@@ -911,6 +1012,11 @@ export function apply(ctx, rawConfig) {
         judgeCalls: 0,
         judgeChars: 0,
         judgeLastError: undefined,
+        /** Whether the auto mode (agent preset) decision was attempted. */
+        presetTried: false,
+        /** Last auto preset decision: { id, why, applied, error? }. */
+        preset: undefined,
+        presetWrites: 0,
       }
       states.set(agent, state)
     }
@@ -1136,6 +1242,9 @@ export function apply(ctx, rawConfig) {
    */
   function writeEffort(agent, tier, source) {
     if (config.reasoning.mode === 'off') return false
+    // The sidebar switch is the human's override. Off means hands off: no
+    // default write at session creation, no rule write per message, no judge.
+    if (!autoReasoning) return false
     const state = states.get(agent)
     if (state === undefined || state.mode === 'off') return false
     try {
@@ -1147,18 +1256,10 @@ export function apply(ctx, rawConfig) {
       if (typeof handle?.select !== 'function') return false
       const current = typeof handle.current === 'function' ? handle.current() : undefined
 
-      // Respect a level chosen outside this plugin — the user picking one in the
-      // composer. Overwriting it is the fastest way to make the feature hated.
-      if (source !== 'forced'
-        && state.effort !== undefined
-        && typeof current?.reasoningEffort === 'string'
-        && current.reasoningEffort !== state.effort) {
-        state.forcedEffort = current.reasoningEffort
-        state.effort = current.reasoningEffort
-        state.effortSource = 'user-pinned'
-        return false
-      }
-
+      // With the switch on the plugin is authoritative on every message: a
+      // composer value that differs from ours is simply replaced. Manual
+      // control is the switch itself (off), not a one-off pick that silently
+      // disables auto-selection for the rest of the session.
       const floor = state.forcedEffort === undefined ? config.reasoning.minEffort : undefined
       const chosen = pickEffort(tier, declared, floor)
       if (chosen === undefined) return false
@@ -1177,6 +1278,7 @@ export function apply(ctx, rawConfig) {
   /** Optional second opinion; because it awaits, it lands on the following step. */
   async function refineWithJudge(agent, text) {
     try {
+      if (!autoReasoning) return
       const state = states.get(agent)
       if (state === undefined) return
       const selection = selectionOf(agent)
@@ -1189,6 +1291,86 @@ export function apply(ctx, rawConfig) {
     } catch (error) {
       warn(`reasoning refinement failed: ${String(error)}`)
     }
+  }
+
+  /* ---------------------------------------------------------------- *
+   * conversation mode (agent preset)
+   * ---------------------------------------------------------------- */
+
+  const presetsService = () => {
+    try {
+      return ctx.get?.('agentPresets') ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Switch this session's agent preset to the one chosen for its first message.
+   *
+   * DSH only lets a session switch before its first turn; the registry rejects
+   * the request with `agent-preset/locked` afterwards. That rejection is
+   * recorded in state.preset (and shown by the gate tool) rather than thrown:
+   * the message still runs under the preset the session already has.
+   */
+  async function applyPreset(agent, state, choice, verdict) {
+    const service = presetsService()
+    if (service === null || service === undefined || typeof service.select !== 'function') {
+      state.preset = { id: choice.id, why: choice.why, applied: false, error: 'no agentPresets service' }
+      return
+    }
+    try {
+      const agents = ctx.get?.('agents') ?? null
+      const boundary = typeof agents?.turnBoundaryOf === 'function' ? agents.turnBoundaryOf(agent.session) : undefined
+      if (boundary !== undefined && boundary !== null && boundary.openTurnStartSeq !== null) {
+        state.preset = { id: choice.id, why: choice.why, applied: false, error: 'turn-running' }
+        return
+      }
+      const landed = await service.select(agent, choice.id)
+      state.preset = { id: String(landed ?? choice.id), why: choice.why, applied: true }
+      state.presetWrites = (state.presetWrites ?? 0) + 1
+      // recompose() rebuilt the agent's plugin tree: the restriction registered
+      // on the old scope is gone and the tool catalog is a different one.
+      state.key = undefined
+      state.dispose = undefined
+      state.applied = false
+      state.report = undefined
+      state.denySet = undefined
+      state.hiddenNames = undefined
+      state.hiddenTokens = 0
+      state.visible = undefined
+      // Re-apply this message's plan against the new preset's tool registry.
+      state.classified = true
+      try {
+        setPlan(agent, verdict.tier, verdict.keep)
+      } catch (error) {
+        warn(`re-plan after preset change failed: ${String(error)}`)
+      }
+    } catch (error) {
+      const code = String(error?.code ?? error?.message ?? error)
+      state.preset = { id: choice.id, why: choice.why, applied: false, error: code }
+    }
+  }
+
+  /**
+   * Called from the client while the user is still typing, before the first
+   * send. The agent loop appends turn/start immediately after the inbox
+   * splice, so the inbox hook always loses the race — this earlier hint is
+   * the only moment a preset can still be chosen for the message.
+   */
+  async function presetFromHint(sessionId, text) {
+    if (!autoReasoning || config.autoPreset === false) return { skipped: 'auto-off' }
+    const agents = ctx.get?.('agents') ?? null
+    const agent = typeof agents?.get === 'function' ? agents.get(sessionId) : undefined
+    if (agent === undefined || agent === null) return { skipped: 'no-agent' }
+    const state = stateOf(agent)
+    if (state.presetTried === true) return { preset: state.preset, skipped: 'already-decided' }
+    const verdict = classify(text, config, keywords)
+    const choice = choosePreset(text, verdict, ruleEffort(text, config.reasoning.defaultEffort))
+    if (choice === undefined) return { skipped: 'no-choice' }
+    state.presetTried = true
+    await applyPreset(agent, state, choice, verdict)
+    return { preset: state.preset }
   }
 
   /**
@@ -1235,12 +1417,20 @@ export function apply(ctx, rawConfig) {
         : effortWithToolFloor(rule.effort, verdict, config)
       writeEffort(agent, tier, state.forcedEffort === undefined ? 'rule' : 'forced')
       if (state.forcedEffort === undefined
+        && autoReasoning
         // Short messages are decided by the rules alone: asking a model about
         // "你好呀" once produced `high`, which is worse than no second opinion.
         && text.length >= 30
         && (config.reasoning.judge === 'model' || (config.reasoning.judge === 'auto' && !rule.confident))) {
         void refineWithJudge(agent, text)
       }
+    }
+    // Mode (agent preset): after the reasoning level, before the tool plan.
+    // One attempt per agent — a session's preset is locked after its first turn.
+    if (state.presetTried !== true && autoReasoning && config.autoPreset !== false) {
+      state.presetTried = true
+      const choice = choosePreset(text, verdict, ruleEffort(text, config.reasoning.defaultEffort))
+      if (choice !== undefined) void applyPreset(agent, state, choice, verdict)
     }
     if (state.mode !== 'auto') return
     state.reason = verdict.reason
@@ -1403,9 +1593,17 @@ export function apply(ctx, rawConfig) {
                 ? 'Revealed groups take effect on the next step; mention that before calling one of them.'
                 : 'Every tool group is currently visible.',
               state?.reason === undefined ? '' : `why: ${state.reason}.`,
-              state?.effort === undefined
-                ? (config.reasoning.mode === 'off' ? 'reasoning effort: off.' : 'reasoning effort: not written.')
-                : `reasoning effort: ${state.effort} (${state.effortSource ?? 'rule'}).`,
+              config.reasoning.mode === 'off'
+                ? 'reasoning effort: off.'
+                : !autoReasoning
+                  ? 'reasoning effort: manual — the auto-reasoning switch is off.'
+                  : state?.effort === undefined
+                    ? 'reasoning effort: not written.'
+                    : `reasoning effort: ${state.effort} (${state.effortSource ?? 'rule'}).`,
+              state?.preset === undefined
+                ? ''
+                : `mode: ${state.preset.id} — ${state.preset.applied ? 'switched' : `not switched (${state.preset.error})`}`
+                  + `${state.preset.why === undefined ? '' : ` · chosen: ${state.preset.why}`}.`,
               config.log
                 ? `events c/i/p/x=${diag.created}/${diag.inbox}/${diag.preStep}/${diag.preExecute}${diag.lastHuman === '' ? '' : ` firstHuman=${JSON.stringify(diag.lastHuman)}`}`
                 : '',
@@ -1569,6 +1767,73 @@ export function apply(ctx, rawConfig) {
   }
 
   /* ---------------------------------------------------------------- *
+   * sidebar switch: automatic reasoning level
+   * ---------------------------------------------------------------- */
+
+  /** Flip the switch, remember it, and return what the client should display. */
+  function setAutoReasoning(next) {
+    autoReasoning = next === true
+    const persisted = writeAutoPreference(autoReasoning)
+    return { auto: autoReasoning, persisted }
+  }
+
+  try {
+    ctx.inject(['webServer'], (scoped) => {
+      scoped.effect(() => scoped.webServer.register({
+        kind: 'exact',
+        path: '/tool-budget/auto',
+        async handler(req, res) {
+          const send = (status, body) => {
+            res.statusCode = status
+            res.setHeader('content-type', 'application/json; charset=utf-8')
+            res.setHeader('cache-control', 'no-store')
+            res.end(JSON.stringify(body))
+          }
+          try {
+            if (req.method === 'GET' || req.method === 'HEAD') {
+              send(200, { auto: autoReasoning, mode: config.reasoning.mode })
+              return
+            }
+            if (req.method !== 'POST') {
+              res.setHeader('allow', 'GET, POST')
+              send(405, { error: 'method not allowed' })
+              return
+            }
+            let raw = ''
+            for await (const chunk of req) {
+              raw += chunk
+              if (raw.length > 4096) { send(413, { error: 'body too large' }); return }
+            }
+            let body
+            try {
+              body = raw.trim() === '' ? {} : JSON.parse(raw)
+            } catch {
+              send(400, { error: 'invalid json' })
+              return
+            }
+            if (typeof body?.auto === 'boolean') {
+              const result = setAutoReasoning(body.auto)
+              send(result.persisted ? 200 : 500, result)
+              return
+            }
+            if (body !== null && typeof body === 'object'
+              && typeof body.sessionId === 'string' && typeof body.text === 'string') {
+              const result = await presetFromHint(body.sessionId, body.text)
+              send(200, result)
+              return
+            }
+            send(400, { error: 'expected {auto: boolean} or {sessionId, text}' })
+          } catch (error) {
+            try { send(500, { error: String(error) }) } catch { /* response already closed */ }
+          }
+        },
+      }), 'dsh-tool-budget: auto-reasoning switch route')
+    })
+  } catch (error) {
+    warn(`auto-reasoning route registration failed: ${String(error)}`)
+  }
+
+  /* ---------------------------------------------------------------- *
    * /toolbudget
    * ---------------------------------------------------------------- */
 
@@ -1629,6 +1894,13 @@ export function apply(ctx, rawConfig) {
                   + `${state.effortSource === undefined ? '' : ` (${state.effortSource})`}`
                   + ` · 写入次数 writes: ${state.effortWrites}`
                   + ` · 小模型判定 judge calls: ${state.judgeCalls}`,
+                `自动选档 auto-select: ${autoReasoning ? 'on（插件每条消息自动写推理等级）' : 'off（手动档位，插件不写入）'}`,
+                `会话模式 mode (agent preset): ${state.preset === undefined
+                  ? '未决定 / undecided'
+                  : state.preset.applied
+                    ? `${state.preset.id}（已切换 / switched）`
+                    : `${state.preset.id}（未切换 / not switched: ${state.preset.error}）`}`
+                  + `${state.preset?.why === undefined ? '' : ` · ${state.preset.why}`}`,
                 `小模型判定开销 judge cost: ~${Math.round(state.judgeChars / 3.5)} tokens（累计，含输入与输出）`,
                 '',
                 '估算按 schema 字符数 / 3.5 折算，用于比较多少，不等于真实账单。',
@@ -1678,8 +1950,12 @@ export const __testing = {
   estimateTokens,
   looksToolFree,
   ruleEffort,
+  choosePreset,
   pickEffort,
   effortWithToolFloor,
   TIER_ORDER,
   EFFORT_ORDER,
+  readAutoPreference,
+  writeAutoPreference,
+  autoSettingsFile,
 }

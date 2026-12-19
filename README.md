@@ -1,8 +1,18 @@
 # dsh-tool-budget（工具预算）
 
-按会话隐藏用不上的工具组，减少模型每次请求中工具 schema 的常驻 token 开销。插件名称：Tool budget / 工具预算。兼容 DSH 0.3.0-rc.1。
+**让每条消息只带它真正需要的东西：合适的工具表、合适的推理强度、合适的会话模式。**
 
-## 它做什么
+一个本地、零额外模型调用的 DSH 插件。它读你的消息，然后做三件事：
+
+- **裁剪工具表** —— 把本轮用不上的工具组从模型可见列表里隐藏，闲置工具的 schema 不再随每次请求计费。真实 103 工具目录（约 3.99 万 token / 请求）上，50 轮基准平均省 **69.7%** 的工具 schema token，中位 77.3%。
+- **选推理等级** —— 按任务**结构**（不是话题词汇）为每条消息选 `low / high / max`：证明与推导最高，代码生成与调试其次，知识回忆最低。
+- **选会话模式** —— 新会话的第一条消息决定它的 agent preset（聊天 / 标准 / PTC / 创造 / 极简 / OPS），真的切换一整套工具与提示词组合，不只是改个标签。
+
+输入框工具行里（「AI 控制电脑」旁边）有一个绿色小开关 **自动推理**：开着插件全自动；关掉后推理等级和会话模式都交回你手动控制。全程失败开放——插件出错时会话仍保留完整工具集。
+
+插件名称：Tool budget / 工具预算。兼容 DSH 0.3.0-rc.1 及以上（在 0.3.0-rc.4 上实测）。
+
+## 工具可见性：细节
 
 - 会话开始时用本地关键词与结构启发式判断当前请求需要哪些工具组，不额外调用模型。
 - 保留范围按消息内容决定：普通消息不额外保留工具组；有主题或较重的请求保留搜索基线和提到的组；较重任务再保留子代理与任务板、日程与插件组。其余组从模型可见列表中隐藏。
@@ -58,7 +68,12 @@
 
 **注入上下文不算你说的话**：DSH 把运行上下文和技能目录也作为 `user` 角色消息注入，里面列着 office / desktop / search 这些词。插件按 `<system-reminder` 前缀过滤掉它们，否则每条消息都会被判成高推理、并撑宽工具计划。
 
-**不覆盖你手动改的值**：如果你的会话当前档位不是插件上次写入的那个值，插件认定是你在界面上手动选的，自动锁定并不再改动（`/toolbudget stats` 显示 `user-pinned`）。
+**输入框工具行有一个人为控制的开关**（`conversation.input.left` 槽，排在「**AI 控制电脑**」控件后面、思考等级滑块之前）：**自动推理**。
+
+- **开**（默认）：插件对**每一条消息**自己选推理等级，并覆盖输入框里之前的档位——不再因为一次临时的手动选择就把整个会话钉死（旧的 `user-pinned` 锁定已移除）。
+- **关**：插件完全不写推理等级（包括新会话的默认档位），推理等级完全由你在模型菜单里手动控制。
+
+开关位置保存在插件自己的文件 `~/.dsh/storages/tool-budget/settings.json`（`autoReasoning`），重载插件或重启应用后仍然生效；`config.reasoning.autoSelect` 只是还没有手动切换过时的默认值（`true`）。
 
 写入走的是会话自己的模型选择（`agent.model.select`），而不是 `agent/request` 钩子——DSH 的 loop 会拒绝在 request 阶段改推理强度。只有模型**确实声明**了推理档位才会写入，并且会按声明值就近映射；模型没有档位声明时这个功能整体不生效。
 
@@ -67,6 +82,7 @@
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `mode` | `auto` | `off` 关闭整个推理等级功能 |
+| `autoSelect` | `true` | 「自动推理」开关的默认位置；一旦手动切换过，以保存的值为准 |
 | `defaultEffort` | `low` | 规则拿不准时的默认档位 |
 | `minEffort` | `low` | 硬下限：设成 `high` 就永不低于 high |
 | `toolFloor` | `low`（关） | 命中工具组时的下限。本机模型无 `medium`，设成 `medium` 等于让所有带工具词的消息跑 `high`，慎开 |
@@ -89,6 +105,31 @@ tool_budget  { "groups": ["__reasoning__"] }
 tool_budget  { "effort": "max" }
 ```
 
+## 会话模式（agent preset 自动选择）
+
+「模式」在 DSH 里是一个 **agent preset**：决定这个会话装哪些插件——工具表、提示词段落、技能都不一样。内置：标准模式 `standard`、聊天模式 `chat`、PTC 模式 `ptc`、极简模式 `minimal`、创造模式 `cordis`；装了 dsh-ops 还有 OPS (PTC) `ops-ptc`。
+
+插件按**第一条消息**选模式，执行的顺序是：**推理等级 → 会话模式 → 工具可见性**。
+
+| 选中的模式 | 触发 |
+|---|---|
+| 创造模式 `cordis` | 给 DSH 写插件 / 预设 / 主题 / 技能 / 命令（或直接说「创造模式」） |
+| OPS (PTC) `ops-ptc` | 提到 `dsh-ops`、`ops_*` 工具、OPS 模式 |
+| 极简模式 `minimal` | 消息里点名「极简模式」 |
+| PTC 模式 `ptc` | 批量 / 遍历 / 汇总 / 去重 / 统计 / 抓取全部 … 这类批量工具调用任务 |
+| 聊天模式 `chat` | 闲聊或知识问答（工具分类为 minimal 且推理等级为 low） |
+| 标准模式 `standard` | 其余默认 |
+
+**为什么在「输入时」选，而不是收到消息时**：DSH 只允许在第一轮**开始之前**切换 preset，`turn/start` 之后锁死（`agent-preset/locked`）。在 `agent/inbox/inserted` 里调用 `select()` 时回合已经开始了（实测 inbox splice 到 turn/start 只隔 93ms）。所以插件从客户端拿草稿文本：打字停顿 350ms 就把 `{sessionId, text}` 报给宿主，宿主趁会话还是空的调用 `agentPresets.select()`，发送时模式已就位。
+
+**不是空壳**，会话日志可验证：
+
+- `agent-preset/selected {"agentPreset":"chat"}` 出现在 `turn/start` 之前；
+- 紧随其后的 `request/header.tools` 是那个 preset 的真实工具表——聊天模式只有 `web_fetch, web_search` 两个，标准 / 创造模式是 50 个；
+- 界面标题旁的模式文字也变成对应模式。
+
+**限制**（DSH 本身的行为）：只有新会话的第一条消息能选；已开过一轮的会话已锁定（`state.preset.error = agent-preset/locked`，`/toolbudget stats` 的「会话模式」行会显示）。粘贴后立刻回车（<350ms）会赶不上提示 → 退回默认标准模式，不影响消息正常执行。同一个「自动推理」开关控制；`config.autoPreset: false` 可单独关闭。
+
 ## 用法
 
 - `/toolbudget`：查看当前档位、模式、可见/隐藏的组以及大致节省的 token 估算。
@@ -98,6 +139,7 @@ tool_budget  { "effort": "max" }
 - `/toolbudget auto`：恢复自动判断。
 - `/toolbudget off`：关闭本会话的限制，全部工具组可见。
 - `tool_budget`：始终可见的逃生口。传入 `tier` 或 `groups` 增加可见组，只能增加、不能收回，新组在下一步生效。
+- 输入框工具行的 **自动推理** 开关（`conversation.input.left` 槽，order 25，排在「AI 控制电脑」后面）：开 = 插件每条消息自选推理等级并覆盖输入框；关 = 手动控制，插件不写。`/toolbudget stats` 里的 `auto-select` 行会显示当前状态。
 
 ## 限制
 
@@ -105,7 +147,7 @@ tool_budget  { "effort": "max" }
 - 被隐藏的工具组需要显式调用 `tool_budget` 或 `/toolbudget` 增加可见组后才会重新可见。
 - 隐藏的只是工具 schema；插件用 `systemPrompt.section()` 单独注册的提示段落不会跟着消失，所以省的是工具定义那一大块，不是全部。
 - 在只暴露 `run_code` 的 PTC 会话里，按工具名隐藏不适用。
-- 手动固定档位会暂停自动判断，并且只作用于当前会话。
+- 关闭「自动推理」后插件不写推理等级，由你在模型菜单里手动决定；重新打开后下一条消息恢复自动。
 - 它只减少工具 schema 的常驻 token 开销，不应被当作权限或安全边界。
 
 ## 与同类方案的取舍
@@ -119,9 +161,10 @@ tool_budget  { "effort": "max" }
 - `package.json`：包清单，`dsh.bundle.patch` 指向以下 patch。
 - `cordis.patch.yml`：插入 id 为 `tool-budget` 的插件条目。
 - `index.js`：Host 插件入口，注册 `tool_budget` 工具与 `/toolbudget` 命令。
+- `client.js`：浏览器端入口，注册输入框工具行的「自动推理」开关（`conversation.input.left` 槽）；通过 `/tool-budget/auto`（GET 读、POST 写）与 Host 通信。
 - `locale/en.json`、`locale/zh.json`：Plugin Manager 显示的标题与描述。
 - `icon.svg`：本插件原创绘制的图标。
-- `test/budget.test.mjs`、`test/package.test.mjs`：离线行为测试与包完整性校验。
+- `test/budget.test.mjs`、`test/auto-switch.test.mjs`、`test/package.test.mjs`：离线行为测试、自动推理开关测试与包完整性校验。
 - `README.md`：本文件。插件条目不声明 `meta.detail`，详情页回退到这份 README。
 - `PUBLISHING.md`：发布到 GitHub 与插件市场的完整步骤。
 
