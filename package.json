@@ -1,9 +1,9 @@
 {
   "name": "dsh-tool-budget",
-  "version": "0.6.0",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
-  "description": "Cuts prompt tokens for DeepSeek Harness: hides the tool groups a request does not need, picks a reasoning effort per message from task structure, and selects the right session mode for a new conversation.",
+  "description": "Small-model judge for DeepSeek Harness: it thinks first, then picks each message's session mode, reasoning effort and visible tool groups. Shows its reasoning in the composer; chat mode is opt-in; 58% fewer prompt tokens and ~90% lower cost in a controlled A/B.",
   "license": "MIT",
   "main": "index.js",
   "exports": {

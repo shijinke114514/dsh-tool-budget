@@ -1,171 +1,98 @@
 # dsh-tool-budget（工具预算）
 
-**让每条消息只带它真正需要的东西：合适的工具表、合适的推理强度、合适的会话模式。**
+**小模型先推理，再把每条消息真正需要的东西配好：会话模式、推理等级、工具组。**
 
-一个本地、零额外模型调用的 DSH 插件。它读你的消息，然后做三件事：
+一个 DSH 插件（v0.8.0）。你在输入框打字停顿约 350ms，插件就让一个小模型（默认 `deepseek-flash`，`reasoningEffort: low`，先思考再决定）读这条消息，输出一行 JSON，一次决定三件事：
 
-- **裁剪工具表** —— 把本轮用不上的工具组从模型可见列表里隐藏，闲置工具的 schema 不再随每次请求计费。真实 103 工具目录（约 3.99 万 token / 请求）上，50 轮基准平均省 **69.7%** 的工具 schema token，中位 77.3%。
-- **选推理等级** —— 按任务**结构**（不是话题词汇）为每条消息选 `low / high / max`：证明与推导最高，代码生成与调试其次，知识回忆最低。
-- **选会话模式** —— 新会话的第一条消息决定它的 agent preset（聊天 / 标准 / PTC / 创造 / 极简 / OPS），真的切换一整套工具与提示词组合，不只是改个标签。
+- **会话模式**（agent preset）—— 标准 / PTC / 创造 / 极简 / OPS (PTC)；**聊天模式默认屏蔽**（独立开关可开）。新会话在 `turn/start` 之前 `select()`；已开始的会话在发送前用 `recompose()` 重新装配并补写 `agent-preset/selected`，真的换掉整套工具与提示词，不只是改标签。
+- **推理等级** —— `off / low / medium / high / max`，按模型实际声明的档位映射（本机 `deepseek-flash` 声明 `off/low/high/max`）；`model.select` 写入，**第一条请求**就是对的档。
+- **工具组** —— `search / office / motion / desktop / team / routine` 只保留用得上的；其余组的 schema 从该会话的模型可见工具表里摘掉，不再随每次请求计入 prompt。
 
-输入框工具行里（「AI 控制电脑」旁边）有一个绿色小开关 **自动推理**：开着插件全自动；关掉后推理等级和会话模式都交回你手动控制。全程失败开放——插件出错时会话仍保留完整工具集。
+模型没赶上（粘贴后立刻回车）或输出不合法时，退回原来的本地关键词/结构规则，**失败开放**：会话仍保留完整工具集，不会把会话弄坏。
 
-插件名称：Tool budget / 工具预算。兼容 DSH 0.3.0-rc.1 及以上（在 0.3.0-rc.4 上实测）。
+## 输入框界面
 
-## 工具可见性：细节
-
-- 会话开始时用本地关键词与结构启发式判断当前请求需要哪些工具组，不额外调用模型。
-- 保留范围按消息内容决定：普通消息不额外保留工具组；有主题或较重的请求保留搜索基线和提到的组；较重任务再保留子代理与任务板、日程与插件组。其余组从模型可见列表中隐藏。
-- **高置信度「无需工具」模式**（问候、纯计算、纯定义、单位换算、短翻译）直接隐藏全部可分组，即使消息里夹带了搜索类字眼。消息里出现向外动作词（搜索、读取、运行、创建、发送……）时该捷径自动失效。
-- **最小收益门槛**（**默认关闭**）：打开后若被隐藏的 schema 总量低于门槛，插件保持原样不动。默认关闭的原因：冷启动会话的注册表可能还没注册完，会被误判成「省不下什么」并锁成全量可见。
-- 当前档位显示为 minimal、standard、full 之一，全部工具组都保留时为 full。
-- 同一话题内只增不减，避免工具列表抖动打断 provider 的提示词缓存。**但两种情况下会收窄**：话题真正切换时（新消息的话题组与上一轮完全不重叠），以及显式请求 `tool_budget {"tier":"minimal"}` ——否则一次视频请求会把视频组永久留住，实测 6 轮内节省从 22.6k 掉到 0.3k。
-- **子会话**（子 agent）的委托提示词被包在注入上下文里，不可靠，因此子会话统一停在保守的 `standard` 档（隐藏 desktop / motion 等大组），需要更细时由模型调 `tool_budget` 展开。推理等级仍会按配置写入默认档。
-- 失败开放：插件内部出现异常或逃生口工具无法注册时不应用限制，会话保留完整工具集。
-
-## 调用兜底
-
-除了「不让模型看见」，还有一道分发侧兜底：如果模型凭着记忆调用了一个确实已被隐藏的工具，插件会拒绝这次调用，并明确告诉它去调用 `tool_budget` 放开该组后重试，而不是丢一个无从下手的「未知工具」。只有实测确认已从可见列表移除的工具才会被拦，拿不到真实可见集时这道兜底完全不生效——误拦比缺少提示更贵。
-
-`tools/pre-execute` 拦不到已经注入的 schema，所以它只负责省执行成本与改善报错体验，省 token 的主力始终是可见性层。
-
-## 严格度
-
-| 严格度 | 行为 |
-| --- | --- |
-| `loose` | 只做可见性隐藏 + 对已隐藏工具的兜底拒绝 |
-| `standard`（默认） | 同上 |
-| `strict` | 另外拒绝「本轮内完全相同的参数重复调用」（轮询类工具默认豁免） |
-
-`strict` 的重复抑制只对参数逐字相同的调用生效，且 `job_output`、`wait_agent`、`team_task_list` 等预期会重复轮询的工具默认在豁免名单里。
-
-## 推理等级
-
-每收到一条新的用户消息，插件会先决定这一轮用多大推理强度，默认是 `low`。
-
-插件内部按 `off → minimal → low → medium → high → max` 理解整条阶梯，但**只写模型真正声明过的档位**，按就近映射（优先升档）。实测本机 deepseek-flash 声明的是 `["off","low","high","max"]` —— 没有 `medium`，所以任何「medium 下限」在这台机器上都会落成 `high`。模型没有档位声明时，这个功能整体不生效。
-
-**执行顺序是硬约束**：先同步写推理等级，再做工具可见性判断。两者都必须在步骤组装之前落地——反过来会让工具表先全量发出去一轮，正好是这个插件要消除的浪费。所以推理等级走同步路径（档位表在会话创建时就预热好），只有小模型判定是异步的，它的结果从下一步生效。
-
-判断分两级：
-
-1. **本地规则**（零成本）：按**任务结构**打分，而不是按话题词汇。依据是 [The Reasoning Tax](https://arxiv.org/abs/2608.26235) —— 结构比难度标签更能预测推理收益：
-
-| 结构信号 | 权重 | 依据 |
-|---|---:|---|
-| 顺序推理链：证明 / 推导 / 归纳 / 反证 / 复杂度分析 / 逐步 | +3 | TES 最高的一类（数学、竞赛编程） |
-| 代码生成 / 算法实现 / 重构 / 测试 / 性能调优 | +2 | LiveCodeBench 类，收益高 |
-| 因果调试链：根因 / 定位 / 排查 / 竞态 / 死锁 / 报错 | +2 | 顺序推理 |
-| 架构 / 设计 / 取舍 / 方案 / 选型 / 迁移 | +1 | 规划类，收益中等 |
-| 普通真实工作：修 / 改 / 配置 / 部署 / 搜索 / 文档 / 审查 | +1 | 不该停在最低档 |
-| **知识回忆**：是什么 / 定义 / 解释 / 区别 / 原理 | **−2** | TES 低，**即使话题听起来难** |
-
-   多个子任务（连接词 ≥2 或超长）再 +1。得分 0 → `low`，1 → `medium`，2–4 → `high`，≥5 或「推理链 + 定理/算法等限定词」→ `max`。
-   这条负权重是刻意的：知识回忆型问题**不会**因为出现「架构」「复杂度」这类词就被抬高。
-2. **小模型判定**（可选）：规则拿不准**且消息不少于 30 字**时，用同厂商更小的模型做一次极小的判定（输出上限 8 token，8 秒超时，每会话默认最多 40 次）。找不到更小的模型、调用失败或超时，就退回规则结果。短消息不送判定——实测问一次「你好呀」会被回 `high`，比没有第二意见更糟。
-
-为什么**不**默认全部拉满：同一批研究（[When More Thinking Hurts, ACL 2026](https://aclanthology.org/2026.findings-acl.1199/)）发现高预算下存在**「把原本答对的改成答错」**的现象，统一分配计算是次优的；[Underthinking/Overthinking](https://arxiv.org/abs/2505.00127) 也指出模型对简单题想太多、对难题想太少。所以目标是把计算放到**该放的形状**上，而不是整体抬高。
-
-**注入上下文不算你说的话**：DSH 把运行上下文和技能目录也作为 `user` 角色消息注入，里面列着 office / desktop / search 这些词。插件按 `<system-reminder` 前缀过滤掉它们，否则每条消息都会被判成高推理、并撑宽工具计划。
-
-**输入框工具行有一个人为控制的开关**（`conversation.input.left` 槽，排在「**AI 控制电脑**」控件后面、思考等级滑块之前）：**自动推理**。
-
-- **开**（默认）：插件对**每一条消息**自己选推理等级，并覆盖输入框里之前的档位——不再因为一次临时的手动选择就把整个会话钉死（旧的 `user-pinned` 锁定已移除）。
-- **关**：插件完全不写推理等级（包括新会话的默认档位），推理等级完全由你在模型菜单里手动控制。
-
-开关位置保存在插件自己的文件 `~/.dsh/storages/tool-budget/settings.json`（`autoReasoning`），重载插件或重启应用后仍然生效；`config.reasoning.autoSelect` 只是还没有手动切换过时的默认值（`true`）。
-
-写入走的是会话自己的模型选择（`agent.model.select`），而不是 `agent/request` 钩子——DSH 的 loop 会拒绝在 request 阶段改推理强度。只有模型**确实声明**了推理档位才会写入，并且会按声明值就近映射；模型没有档位声明时这个功能整体不生效。
-
-配置项（`config.reasoning`）：
-
-| 字段 | 默认 | 说明 |
-| --- | --- | --- |
-| `mode` | `auto` | `off` 关闭整个推理等级功能 |
-| `autoSelect` | `true` | 「自动推理」开关的默认位置；一旦手动切换过，以保存的值为准 |
-| `defaultEffort` | `low` | 规则拿不准时的默认档位 |
-| `minEffort` | `low` | 硬下限：设成 `high` 就永不低于 high |
-| `toolFloor` | `low`（关） | 命中工具组时的下限。本机模型无 `medium`，设成 `medium` 等于让所有带工具词的消息跑 `high`，慎开 |
-| `judge` | `auto` | `auto` = 只在规则不确定时用小模型；`model` = 每次都问；`off` = 只用规则 |
-| `judgeModel` | `''` | 留空则自动挑同厂商名字里带 flash / lite / mini 等的模型 |
-| `maxJudgeTokens` | `8` | 小模型输出上限 |
-| `maxJudgePerSession` | `40` | 每会话小模型调用次数上限 |
-
-`/toolbudget stats` 里能看到当前档位、写入次数、小模型判定次数和它自己花掉的 token——如果判定开销超过它帮你省下的，就把它关掉或改成 `judge: 'off'`。
-
-想立刻重算一次（不花 schema token，只是复用现有的 `groups` 参数）：
+输入框卡片固定 **140px** 高，左右两栏，中间线是左栏自己的 `border-right`（永远对齐）：
 
 ```
-tool_budget  { "groups": ["__reasoning__"] }
+┌─────────────────────┬──────────────────────────────────────────┐
+│ [  +  ] [ 完全权限 ⌄ ] │  发消息或创建任务…（输入区固定 84px，超出可上下滚）│
+│ [ ● AI 控制电脑 ] [ 自动推理 ● ] │                                          │
+│ [ 聊天模式 ○ ] [ 判定 标准 · medium ▸ ] │  ──────────────────────────────  │
+│  2×3 等宽按钮格；多了自动换行并滚动 │  上下文 35%  📄  🎤  ●发送          │
+└─────────────────────┴──────────────────────────────────────────┘
 ```
 
-想把本会话钉死在某一档（覆盖自动判断，直到会话结束）：
+- **左半边**是 2×3 的等宽按钮格（每颗约 105×28、圆角 8、12px 字、统一 hover）；现有 6 个控件正好排满，以后新增控件自动换行、超出时滚动（6px 圆角半透明滚动条）。
+- 三个属于本插件的控件：
+  - **自动推理**（总开关，默认开）：开 = 小模型判定三项并生效；关 = 全部交回手动。
+  - **聊天模式**（默认关）：关 = 给模型的模式表里没有 `chat`，模型硬选也无效；开才允许。聊天模式只有 `web_search` / `web_fetch` 两个工具，一次误判会把会话锁死，所以默认屏蔽。
+  - **判定 …** 标签（摘要如 `判定 标准 · medium ▸`）：点开浮在按钮上方（portal 到 body、不裁切），显示最近一次判定：模式 / 推理等级 / 工具组、**模型思考原文**（`reasoning-delta`，多少字）、**判定优先级**（prompt 里的指引顺序）、失败原因；点外面 / Esc / resize 自动关。
+- 原生「完全权限」菜单、AI 控制电脑开关照常可用（它们浮在自己按钮上方）。
 
-```
-tool_budget  { "effort": "max" }
-```
+## 工作原理（一条消息的时序）
 
-## 会话模式（agent preset 自动选择）
+1. **打字提示**：`client.js` 监听草稿，停顿 350ms 且文本变化就 `POST /tool-budget/auto {sessionId, text}`。
+2. **hint judge**：宿主把实时模式表（`agentPresets.list()`，`chat` 按开关过滤）、6 个工具组的名字与标题、当前模式、上一条消息、这条新消息塞进 prompt；调 `ctx.get('llm').stream({ provider, model: smallJudgeModel(...), reasoningEffort: 'low', maxTokens: 1024, temperature: 0, timeout 20s, purpose: 'tool-budget-mode' })`；收 `text-delta`（JSON）和 `reasoning-delta`（思考）；`parseHintAnswer` 按白名单校验 → `{mode, effort, groups}`。
+3. **发送前落地**：
+   - 推理等级：`warmEfforts` 读声明档位 → `pickEffort` → `agent.model.select({reasoningEffort})`；记 `lastEffortText`。
+   - 会话模式：`presetForSession` 读当前；不同 → `agentPresets.select`（首轮前）；被 `agent-preset/locked` 拒 → `recompose(agent.ctx, id)` + `session.append('agent-preset/selected', {agentPreset: id})`；只在不处于开着的回合（`turnBoundaryOf().openTurnStartSeq === null`）时做。
+   - 工具组：`verdictFromGroups` → `setPlan` → `reindex` → `denyFor`（catalog − keep − neverHide − `tool_budget`）→ `agent.ctx.tools.restrict({ deny })`。**必须在发送前做**：实测在 `observe()` 里才设对当轮请求太晚（header 仍是全量）。
+4. **收到消息时 `observe()`**（`agent/inbox/inserted` 与 `agent/pre-step`）：同一文本的 `hintDecision` 直接复用；`lastEffortText === text` 就不再写规则等级；工具计划按 `topicGroups` 做「同话题合并、换话题替换」的防抖动。
+5. **运行时兜底**：模型凭记忆调用被隐藏工具 → `tools/pre-execute` 返回带自救指引的拒绝（去调 `tool_budget`）；strict 模式还可拦同参数重复调用（`repeatLimit=2`）。
+6. **逃生口 `tool_budget`**：参数 `tier` / `groups` / `effort`，只增不减、下一步生效；无参数查看当前预算（可见/隐藏组、估算节省、原因、等级来源、模式来源）。`/toolbudget stats|minimal|standard|full|auto|off` 命令同理。
 
-「模式」在 DSH 里是一个 **agent preset**：决定这个会话装哪些插件——工具表、提示词段落、技能都不一样。内置：标准模式 `standard`、聊天模式 `chat`、PTC 模式 `ptc`、极简模式 `minimal`、创造模式 `cordis`；装了 dsh-ops 还有 OPS (PTC) `ops-ptc`。
+### 兜底规则（仅当 hint 没赶上 / 模型失败时使用）
 
-插件按**第一条消息**选模式，执行的顺序是：**推理等级 → 会话模式 → 工具可见性**。
+- `classify(text, config, keywords)`：本地关键词 + 消息长度 + 「无需工具」形态启发式给 `{tier, matched, keep}`；默认档位 `minimal=[]`、`standard=['search']`、`full=全部`。
+- `ruleEffort`：按任务结构打分（推理链/代码生成/调试/设计…）；`effortWithToolFloor` 给工具任务托底。`refineWithJudge`/`askJudge`（同一个小模型，8 token / 8s）只在规则不确定且消息 ≥30 字时调用（现在正常路径已由 hint judge 决定，它只服务兜底）。
+- 兜底规则无额外模型调用；`config.minSavingsTokens` 默认 0（关，避免冷启动误判锁成全量）。
 
-| 选中的模式 | 触发 |
-|---|---|
-| 创造模式 `cordis` | 给 DSH 写插件 / 预设 / 主题 / 技能 / 命令（或直接说「创造模式」） |
-| OPS (PTC) `ops-ptc` | 提到 `dsh-ops`、`ops_*` 工具、OPS 模式 |
-| 极简模式 `minimal` | 消息里点名「极简模式」 |
-| PTC 模式 `ptc` | 批量 / 遍历 / 汇总 / 去重 / 统计 / 抓取全部 … 这类批量工具调用任务 |
-| 聊天模式 `chat` | 闲聊或知识问答（工具分类为 minimal 且推理等级为 low） |
-| 标准模式 `standard` | 其余默认 |
+## 实测：真的省钱了吗
 
-**为什么在「输入时」选，而不是收到消息时**：DSH 只允许在第一轮**开始之前**切换 preset，`turn/start` 之后锁死（`agent-preset/locked`）。在 `agent/inbox/inserted` 里调用 `select()` 时回合已经开始了（实测 inbox splice 到 turn/start 只隔 93ms）。所以插件从客户端拿草稿文本：打字停顿 350ms 就把 `{sessionId, text}` 报给宿主，宿主趁会话还是空的调用 `agentPresets.select()`，发送时模式已就位。
+同一句话、同一模型（deepseek-flash）、同一预设（标准模式），两条新会话，一条开插件、一条禁用插件：
 
-**不是空壳**，会话日志可验证：
+> 帮我读一下工作区里 README.md 的前 30 行，然后用一句话说说这个插件是干嘛的。
 
-- `agent-preset/selected {"agentPreset":"chat"}` 出现在 `turn/start` 之前；
-- 紧随其后的 `request/header.tools` 是那个 preset 的真实工具表——聊天模式只有 `web_fetch, web_search` 两个，标准 / 创造模式是 50 个；
-- 界面标题旁的模式文字也变成对应模式。
+| 指标 | 插件开 | 插件关 | 变化 |
+|---|---:|---:|---:|
+| request/header 工具数 | 41 | 105 | −64 |
+| 请求次数 | 2 | 2 | — |
+| Prompt tokens 合计 | 42,273 | 101,141 | −58,868（−58%） |
+| 新增输入（未命中缓存） | 2,593 | 38,805 | −93% |
+| 缓存命中率 | 93.5% | 62% | +31.5 点 |
+| 输出 tokens | 129 | 516 | — |
+| 界面显示费用 | ¥0.0039 本轮 / ¥0.0041 本会话 | ¥0.0424 | 省 ¥0.0383（约 −90%） |
 
-**限制**（DSH 本身的行为）：只有新会话的第一条消息能选；已开过一轮的会话已锁定（`state.preset.error = agent-preset/locked`，`/toolbudget stats` 的「会话模式」行会显示）。粘贴后立刻回车（<350ms）会赶不上提示 → 退回默认标准模式，不影响消息正常执行。同一个「自动推理」开关控制；`config.autoPreset: false` 可单独关闭。
+不开插件时 105 个工具的完整 schema 一次进请求、还打穿缓存；开插件后 41 个工具、剩下的大头是缓存读取。这是单次简单任务（2 请求、1 次读文件）的对照——方向明确，不是统计平均；另外 hint judge 每次小模型调用的那几厘钱不在会话日志的费用口径里。更早的 50 轮工具表基准（v0.4）平均省 69.7% 工具 schema token 可作参考。
 
-## 用法
+## 会话模式
 
-- `/toolbudget`：查看当前档位、模式、可见/隐藏的组以及大致节省的 token 估算。
-- `/toolbudget stats`：查看可审计的运行统计——已服务模型步数、每步隐藏 token、估算累计节省、被隐藏工具拦截次数、重复调用拦截次数。
-- `/toolbudget stats` 同时显示当前推理等级、写入次数、小模型判定次数与判定开销。
-- `/toolbudget minimal`、`/toolbudget standard`、`/toolbudget full`：把本会话固定到该档位的基线组。
-- `/toolbudget auto`：恢复自动判断。
-- `/toolbudget off`：关闭本会话的限制，全部工具组可见。
-- `tool_budget`：始终可见的逃生口。传入 `tier` 或 `groups` 增加可见组，只能增加、不能收回，新组在下一步生效。
-- 输入框工具行的 **自动推理** 开关（`conversation.input.left` 槽，order 25，排在「AI 控制电脑」后面）：开 = 插件每条消息自选推理等级并覆盖输入框；关 = 手动控制，插件不写。`/toolbudget stats` 里的 `auto-select` 行会显示当前状态。
+- **可用模式**：`standard` 标准、`ptc` PTC（只给 `run_code` + SDK，批量调用工具）、`minimal` 极简（终端+看图）、`cordis` 创造（写 DSH 插件/预设）、`ops-ptc` OPS (PTC)（dsh-ops 的增强 PTC）、`chat` 聊天（仅 web，默认屏蔽）。
+- 判定指引（面板里也能看到）：明确要求切模式 → 照做；要碰电脑/文件/应用/设置/硬件/网络做实事 → 标准，哪怕口气随意；写 DSH 扩展 → 创造；对一批项大量重复调用再筛选/统计/去重 → PTC；当前已是工作模式且只是寒暄/确认 → 保持当前；拿不准 → 标准。
+- **每次草稿都重新判**，所以同一个会话聊着聊着模式可能被模型改掉（比如从创造切到标准）。想稳住：关掉「自动推理」，或等后续加模式锁。
+
+## 配置（DEFAULTS）
+
+`mode:'auto'`, `initialTier:'standard'`, `groups`, `tiers`, `neverHide:[]`, `strictness:'standard'`, `minSavingsTokens:0`, `repeatLimit:2`, `repeatExempt`, `autoPreset:true`, `reasoning:{mode:'auto', autoSelect:true, defaultEffort:'low', minEffort:'low', toolFloor:'low', judge:'auto', judgeModel:'', maxJudgeTokens:8, maxJudgePerSession:40}`, `log:false`。
+
+开关持久化在 `~/.dsh/storages/tool-budget/settings.json`：`autoReasoning`、`allowChat`（默认 false）。
 
 ## 限制
 
-- 判断是本地启发式，不是 LLM 判断，可能低估或高估；`stats` 里的节省是估算，不等于真实账单。
-- 被隐藏的工具组需要显式调用 `tool_budget` 或 `/toolbudget` 增加可见组后才会重新可见。
-- 隐藏的只是工具 schema；插件用 `systemPrompt.section()` 单独注册的提示段落不会跟着消失，所以省的是工具定义那一大块，不是全部。
-- 在只暴露 `run_code` 的 PTC 会话里，按工具名隐藏不适用。
-- 关闭「自动推理」后插件不写推理等级，由你在模型菜单里手动决定；重新打开后下一条消息恢复自动。
-- 它只减少工具 schema 的常驻 token 开销，不应被当作权限或安全边界。
-
-## 与同类方案的取舍
-
-- **能力集来源**：没有走 `pluginInventory/list`。插件清单列出的是「装了哪些插件」，而这个插件需要的是「哪些工具 schema 真的在花 token、能被 `restrict` 收走」——运行时工具注册表才是权威来源，且少一条远程依赖。
-- **没有引入 `ask` 决策**：审批被关闭的会话里 `ask` 等价于拒绝，会把「提醒一下」变成「悄悄拦掉」，违反「误放远好于误拦」。破坏性命令本来就由沙箱和审批层负责，这里不重复一层。
-- **不做每轮 LLM 分类**：每轮一次分类调用的开销会吃掉省下的 schema token，这是整个设计要绕开的成本悖论。
+- 模型判定不一定 100% 准（`deepseek-flash` low 推理档）；面板显示思考原文与优先级供你核对。判定优先级是 prompt 指引，不是硬编码决策树。
+- 打字停顿才触发判定；粘贴立刻回车或模型没答完 → 该条走本地规则兜底（模式不变）。
+- 每位用户的模型路由 / 可用模式以 `agentPresets.list()` 与 `llm.listModels()` 为准；未装 dsh-ops 就没有 `ops-ptc`。
+- 判定记录存在插件进程内存里，插件重载/应用重启后「判定 —」清空。
+- 只降低 prompt 开销，不是权限或安全边界；在只暴露 `run_code` 的 PTC 会话里按工具名隐藏不适用。
+- 状态与显示只在带 `:has(.tb-row2)`（即插件界面在场）的卡片上生效；插件被禁用/卸载时界面立即还原为原生样式。
 
 ## 文件
 
-- `package.json`：包清单，`dsh.bundle.patch` 指向以下 patch。
-- `cordis.patch.yml`：插入 id 为 `tool-budget` 的插件条目。
-- `index.js`：Host 插件入口，注册 `tool_budget` 工具与 `/toolbudget` 命令。
-- `client.js`：浏览器端入口，注册输入框工具行的「自动推理」开关（`conversation.input.left` 槽）；通过 `/tool-budget/auto`（GET 读、POST 写）与 Host 通信。
-- `locale/en.json`、`locale/zh.json`：Plugin Manager 显示的标题与描述。
-- `icon.svg`：本插件原创绘制的图标。
-- `test/budget.test.mjs`、`test/auto-switch.test.mjs`、`test/package.test.mjs`：离线行为测试、自动推理开关测试与包完整性校验。
-- `README.md`：本文件。插件条目不声明 `meta.detail`，详情页回退到这份 README。
-- `PUBLISHING.md`：发布到 GitHub 与插件市场的完整步骤。
+- `index.js`（宿主，~2300 行）：hint judge、模式/等级/工具组落地、`observe`、`tool_budget` 工具、`/toolbudget` 命令、`/tool-budget/auto` 路由。
+- `client.js`（浏览器端，无构建）：`自动推理` 开关组件 + `聊天模式/判定` 组件 + 注入 CSS（两栏布局、等宽按钮格、滚动条、悬浮面板）。
+- `locale/zh.json`、`locale/en.json`：插件管理器的标题与简介。
+- `test/`：`budget` / `auto-switch` / `preset` / `package` 四套离线测试。
+- `CHANGELOG.md`（v0.8.0 起含全部过程）、`PUBLISHING.md`、`market/`（市场条目与文案）、`icon.svg`。
 
-`icon.svg` 为本插件原创内容，可随包再分发。
+兼容 DSH 0.3.0-rc.1 及以上（0.3.0-rc.4 实测）。MIT。

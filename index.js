@@ -48,23 +48,44 @@ function autoSettingsFile() {
   return override !== '' ? override : join(homedir(), '.dsh', 'storages', 'tool-budget', 'settings.json')
 }
 
-/** `undefined` means "never switched": the config default applies. */
-function readAutoPreference() {
+function readSettingsFile() {
   try {
     const parsed = JSON.parse(readFileSync(autoSettingsFile(), 'utf8'))
-    if (typeof parsed?.autoReasoning === 'boolean') return parsed.autoReasoning
-  } catch { /* first run: no file yet */ }
-  return undefined
+    return parsed !== null && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
 }
 
-function writeAutoPreference(value) {
+function writeSettingsFile(patch) {
   try {
     mkdirSync(dirname(autoSettingsFile()), { recursive: true })
-    writeFileSync(autoSettingsFile(), `${JSON.stringify({ autoReasoning: value }, null, 2)}\n`, 'utf8')
+    const next = { ...readSettingsFile(), ...patch }
+    writeFileSync(autoSettingsFile(), `${JSON.stringify(next, null, 2)}\n`, 'utf8')
     return true
   } catch {
     return false
   }
+}
+
+/** `undefined` means "never switched": the config default applies. */
+function readAutoPreference() {
+  const parsed = readSettingsFile()
+  return typeof parsed.autoReasoning === 'boolean' ? parsed.autoReasoning : undefined
+}
+
+function writeAutoPreference(value) {
+  return writeSettingsFile({ autoReasoning: value })
+}
+
+/** Whether the mode judge may choose 聊天模式. Off by default: chat has only web tools. */
+function readAllowChatPreference() {
+  const parsed = readSettingsFile()
+  return typeof parsed.allowChat === 'boolean' ? parsed.allowChat : undefined
+}
+
+function writeAllowChatPreference(value) {
+  return writeSettingsFile({ allowChat: value })
 }
 
 /** Sources that carry a human's own words; injected context never reaches the classifier. */
@@ -567,55 +588,135 @@ function ruleEffort(text, defaultEffort) {
   return { effort, confident }
 }
 
+/* ------------------------------------------------------------------ *
+ * the hint judge — one small-model call decides mode + effort + groups
+ *
+ * While the user is typing (pause 350ms) the client reports the draft. A
+ * tiny model call reads the message and answers one line of JSON:
+ *
+ *   {"mode":"standard","effort":"medium","groups":["search","desktop"]}
+ *
+ *   mode    a session capability profile (agent preset):
+ *             chat     聊天模式  web search + text only; NO files, NO terminal
+ *             standard 标准模式  files, shell, desktop, office — full working set
+ *             ptc      PTC 模式  standard + batch tool orchestration
+ *             cordis   创造模式  building DSH plugins / presets / themes / skills
+ *             minimal  极简模式  terminal + image reading only
+ *             ops-ptc  OPS(PTC)  the ops_* tool face
+ *   effort  off | minimal | low | medium | high | max
+ *   groups  which tool groups must stay visible (subset of config.groups)
+ *
+ * All three decisions used to be keyword tables; a word list kept misreading
+ * real requests ("现在帮我把 B 站整好" → 聊天模式 with two web tools). The
+ * keyword tables stay only as a fallback for a message that was sent before
+ * the model answered.
+ * ------------------------------------------------------------------ */
+
+/** The priority order the hint prompt teaches the judge (also shown in the UI). */
+const JUDGE_PRIORITY = [
+  '用户明确要求切换模式 → 照用户说的选',
+  '要碰这台电脑 / 文件 / 应用 / 设置 / 硬件 / 网络做实事（修、改、装、回退、查、开、清、搜）→ 标准模式，哪怕口气随意',
+  '开发 DSH 的插件 / 预设 / 主题 / 技能 → 创造模式',
+  '对一批项做大量重复工具调用并筛选 / 去重 / 统计 / 汇总 → PTC 模式（有 ops_* 工具时 OPS (PTC)）',
+  '当前已是工作模式、只是寒暄或确认 → 保持当前模式',
+  '拿不准 → 标准模式（聊天模式只有联网搜索，什么也干不了）',
+]
+
 /**
- * Pick the conversation MODE (a DSH agent preset) from the message.
- *
- * A preset is the agent's whole composition — its tools, prompt sections and
- * plugins. DSH lets a session change preset only before its first turn (the
- * registry locks it afterwards), so the plugin decides once, on the first
- * message: after the reasoning level, before the tool plan.
- *
- * Returns one of the preset ids that ship with DSH, or `undefined` to leave
- * the current one alone.
+ * Prompt for the hint judge. Exported for tests.
+ * options: { roster: [{id,name,description}], groups: [{name,title}],
+ *            current?, previous?, allowChat?: boolean }
  */
-function choosePreset(text, verdict, rule) {
-  const trimmed = typeof text === 'string' ? text.trim() : ''
-  if (trimmed === '') return undefined
+function buildHintPrompt(text, options) {
+  const roster = options?.roster ?? []
+  const groupList = options?.groups ?? []
+  const current = options?.current
+  const previous = options?.previous
+  const allowChat = options?.allowChat !== false
+  const modeLines = roster.map((p) => {
+    const name = p.name && p.name !== p.id ? ` (${p.name})` : ''
+    const description = p.description ? `: ${String(p.description).replace(/\s+/g, ' ').slice(0, 200)}` : ''
+    return `- ${p.id}${name}${description}`
+  })
+  const groupLines = groupList.map((g) => `- ${g.name}: ${g.title}`)
+  const parts = [
+    'You are the routing model of a DeepSeek Harness session. Read ONE new user message (the previous message is context only).',
+    'Decide what this task ACTUALLY needs and answer with exactly one line of compact JSON.',
+    '',
+    '1) "mode" — the session capability profile (agent preset). Available:',
+    ...modeLines,
+  ]
+  if (!allowChat) parts.push('聊天模式 (chat) is DISABLED by the user: never choose chat. The lightest allowed mode is standard.')
+  parts.push(
+    '',
+    '2) "effort" — reasoning effort for this message: one of off, low, medium, high, max.',
+    '   off: greeting or pure small talk. low: simple answer or a single lookup. medium: ordinary coding, editing, a normal multi-step task.',
+    '   high: root-cause debugging, architecture or design trade-off, non-trivial algorithm. max: formal proof or a hard derivation.',
+    '',
+    '3) "groups" — which tool groups must stay visible for this task. Pick ONLY the groups it needs (empty array when no tool is needed):',
+    ...groupLines,
+    '',
+  )
+  parts.push(`Current session mode: ${current ?? '(unknown)'}`)
+  if (previous) parts.push(`Previous user message: "${String(previous).replace(/\s+/g, ' ').slice(0, 300)}"`)
+  parts.push(
+    '',
+    'New user message:',
+    String(text).slice(0, 1200),
+    '',
+    'Answer with ONE line of JSON and nothing else:',
+    '{"mode":"<mode id>","effort":"<off|low|medium|high|max>","groups":["<group id>", ...]}',
+    '',
+    'How to decide:',
+    '- Judge what the message asks the agent to DO, not how technical it sounds.',
+    '- Anything that touches this computer / files / apps / settings / hardware / the network for a real task (fix, change, install, roll back, check, open, clean, search…) -> standard, even when worded casually.',
+    '- Only pure conversation, explanation, knowledge question, translation or writing text alone may use chat (chat has web search only — no files, no terminal, no desktop).',
+    '- Building DSH plugins / presets / themes / skills -> cordis. Many repetitive tool calls over a list of items -> ptc.',
+    '- If the user explicitly asks to switch mode, choose the mode they asked for.',
+    '- If the current mode is already a working mode and the message is only an acknowledgement or small talk, keep the current mode id.',
+    '- When unsure, choose standard: it can still answer text, whereas chat cannot run anything.',
+    '- groups: include "search" only if web lookup is needed; "desktop" for screen / desktop control; "office" for Word / PPT / Excel documents; "motion" for video or animation; "team" for subagents / task board; "routine" for schedules / reminders / plugins / skills. Leave out what the task does not need.',
+  )
+  return parts.join('\n')
+}
 
-  // 创造模式 (cordis): customising DSH itself — plugins, presets, themes, skills.
-  if (/创造模式|creator mode|creation mode/i.test(trimmed)
-    || /(?:写|做|开发|创建|新建|加|添加|改|修改|优化|扩展).{0,12}(?:dsh|deepseek harness)?.{0,6}(?:插件|预设|preset|主题|皮肤|技能|skill|命令|指令|command)/i.test(trimmed)
-    || /(?:dsh|deepseek harness).{0,10}(?:插件|plugin|preset|预设|主题|theme|技能|skill|命令|command)/i.test(trimmed)
-    || /(?:写|做|开发|编写).{0,4}(?:一个|个)?插件/i.test(trimmed)) {
-    return { id: 'cordis', why: 'DSH 定制 / 插件开发' }
+/**
+ * Parse the hint judge answer. Returns { mode?, effort?, groups? } containing
+ * only values that are valid against the roster / group list; an answer with
+ * no valid field (or not JSON) gives undefined. Exported for tests.
+ */
+function parseHintAnswer(answer, options) {
+  const raw = String(answer ?? '')
+  const start = raw.indexOf('{')
+  const end = raw.lastIndexOf('}')
+  if (start < 0 || end <= start) return undefined
+  let json
+  try {
+    json = JSON.parse(raw.slice(start, end + 1))
+  } catch {
+    return undefined
   }
-
-  // OPS (PTC): the ops_* tool face registered by dsh-ops.
-  if (/\bdsh[- ]?ops\b|\bops[- ]?ptc\b|\bops_\w+|OPS\s*\(PTC\)|OPS\s*模式/i.test(trimmed)) {
-    return { id: 'ops-ptc', why: 'OPS 工具面' }
+  if (json === null || typeof json !== 'object' || Array.isArray(json)) return undefined
+  const modes = (options?.roster ?? []).map((p) => p.id)
+  const groupNames = (options?.groups ?? []).map((g) => g.name)
+  const out = {}
+  if (typeof json.mode === 'string') {
+    const m = json.mode.trim().toLowerCase()
+    if (modes.includes(m)) out.mode = m
   }
-
-  // Explicit request for the baseline mode.
-  if (/极简模式|minimal\s*(?:模式|mode)/i.test(trimmed)) return { id: 'minimal', why: '点名极简模式' }
-
-  // PTC: bulk tool calls whose results are then filtered / counted / merged.
-  if (/批量|批处理|遍历|逐[个条行]|每一[个条]|全部文件|所有文件|整个目录|一大堆|大量|汇总|去重|统计|筛选|聚合|归类|逐一/.test(trimmed)
-    || /(?:抓取|爬取|读取|扫描|处理|检查).{0,8}(?:所有|全部|多个|几十|上百|上千)/.test(trimmed)
-    || /\b(?:batch|bulk|scrape all|crawl|aggregate|dedup)\b/i.test(trimmed)) {
-    return { id: 'ptc', why: '批量工具调用 / 数据汇总' }
+  if (typeof json.effort === 'string') {
+    const e = json.effort.trim().toLowerCase()
+    if (EFFORT_ORDER.includes(e)) out.effort = e
   }
-
-  // 聊天模式: a knowledge question or small talk — low effort and nothing
-  // beyond the search group (chat keeps web search). "把这段话翻译成英文：
-  // 今天天气很好" matches 'search' only because of the word 天气; it is still
-  // a chat request, while "看看那个窗口" (desktop group) is not.
-  if ((rule === undefined || rule.effort === 'low')
-    && (verdict === undefined || verdict === null
-      || (verdict.matched ?? []).every((group) => group === 'search'))) {
-    return { id: 'chat', why: '聊天 / 知识问答，无需文件与终端' }
+  if (Array.isArray(json.groups)) {
+    const picked = json.groups
+      .filter((g) => typeof g === 'string')
+      .map((g) => g.trim().toLowerCase())
+      .filter((g) => groupNames.includes(g))
+    out.groups = [...new Set(picked)]
   }
-
-  return { id: 'standard', why: '默认工作模式' }
+  if (out.mode === undefined && out.effort === undefined && out.groups === undefined) return undefined
+  return out
 }
 
 /**
@@ -706,6 +807,12 @@ export function apply(ctx, rawConfig) {
   // default so the choice survives plugin reloads and app restarts.
   const savedAuto = readAutoPreference()
   let autoReasoning = savedAuto === undefined ? config.reasoning.autoSelect !== false : savedAuto
+  // The separate "allow chat mode" switch. Off by default: 聊天模式 only has
+  // web search tools, so a misjudged chat locks the whole session out of any
+  // real work. Turned on, the mode judge may choose it again.
+  const savedAllowChat = readAllowChatPreference()
+  let allowChat = savedAllowChat === undefined ? false : savedAllowChat
+
 
   /** Per-agent gate state. Weak so a disposed agent is never a leak. */
   const states = new WeakMap()
@@ -1014,6 +1121,10 @@ export function apply(ctx, rawConfig) {
         judgeLastError: undefined,
         /** Whether the auto mode (agent preset) decision was attempted. */
         presetTried: false,
+        /** Mode-judge accounting (the small model that picks the preset). */
+        presetJudgeCalls: 0,
+        presetJudgeChars: 0,
+        presetJudgeError: undefined,
         /** Last auto preset decision: { id, why, applied, error? }. */
         preset: undefined,
         presetWrites: 0,
@@ -1144,6 +1255,15 @@ export function apply(ctx, rawConfig) {
     if (state.judgeCalls >= config.reasoning.maxJudgePerSession) return undefined
     const model = await smallJudgeModel(selection.provider, state)
     if (model === undefined) return undefined
+    // Without an explicit effort a reasoning model spends the tiny token
+    // budget thinking and emits nothing; ask for its lowest declared effort.
+    let judgeEffort = undefined
+    try {
+      const info = await llm.resolveModelInfo?.(selection.provider, model)
+      const ids = Array.isArray(info?.reasoning?.efforts) ? info.reasoning.efforts.map((e) => e.id) : []
+      if (ids.includes('off')) judgeEffort = 'off'
+      else if (ids.length > 0) judgeEffort = ids[0]
+    } catch { /* leave the adapter default */ }
     const prompt = [
       'Decide how much reasoning effort the request below needs.',
       'Answer with exactly one lowercase word from: off, low, medium, high, max.',
@@ -1162,6 +1282,7 @@ export function apply(ctx, rawConfig) {
         for await (const chunk of llm.stream({
           provider: selection.provider,
           model,
+          ...(judgeEffort === undefined ? {} : { reasoningEffort: judgeEffort }),
           messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
           maxTokens: config.reasoning.maxJudgeTokens,
           temperature: 0,
@@ -1305,6 +1426,110 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+
+  /** Roster for the mode judge: the presets this deployment actually offers. */
+  let presetRosterPromise
+  function presetRoster() {
+    if (presetRosterPromise === undefined) {
+      presetRosterPromise = (async () => {
+        try {
+          const service = presetsService()
+          if (service === null || typeof service.list !== 'function') return []
+          const list = await service.list()
+          if (!Array.isArray(list)) return []
+          return list
+            .filter((p) => p !== null && typeof p === 'object' && typeof p.id === 'string' && p.id !== '' && p.broken === undefined)
+            .map((p) => ({ id: p.id, name: typeof p.name === 'string' ? p.name : p.id, description: typeof p.description === 'string' ? p.description : '' }))
+        } catch {
+          return []
+        }
+      })()
+    }
+    return presetRosterPromise
+  }
+
+  /**
+   * Ask the small judge model: which mode, how much effort, which tool groups
+   * does this message need? The model THINKS FIRST (reasoning effort `low`,
+   * a generous token budget) and then answers with one line of JSON. Returns
+   * { mode?, effort?, groups? } or undefined when the model is unavailable or
+   * the answer is unusable (callers then keep the current state / fall back to
+   * the local rules).
+   */
+  async function judgeHint(agent, text, state) {
+    const llm = llmService()
+    if (typeof llm?.stream !== 'function') {
+      state.presetJudgeError = 'llm service unavailable'
+      return undefined
+    }
+    const selection = selectionOf(agent)
+    if (selection === undefined) return undefined
+    const roster = await presetRoster()
+    if (!Array.isArray(roster) || roster.length === 0) {
+      state.presetJudgeError = 'no preset roster'
+      return undefined
+    }
+    // 聊天模式 is offered to the model only when the separate switch is on.
+    const available = allowChat ? roster : roster.filter((p) => p.id !== 'chat')
+    const groups = Object.entries(config.groups).map(([name, group]) => ({
+      name,
+      title: typeof group?.title === 'string' && group.title !== '' ? group.title : name,
+    }))
+    const model = await smallJudgeModel(selection.provider, state)
+    if (model === undefined) return undefined
+    // Let the judge reason first (user requirement: 先推理再决定), but not at
+    // the top level: `low` when the model declares it, otherwise its first
+    // declared effort. A reasoning model with no explicit effort would burn a
+    // tiny budget thinking and return nothing — hence the generous limits.
+    let reasoningEffort = undefined
+    try {
+      const info = await llm.resolveModelInfo?.(selection.provider, model)
+      const ids = Array.isArray(info?.reasoning?.efforts) ? info.reasoning.efforts.map((e) => e.id) : []
+      if (ids.includes('low')) reasoningEffort = 'low'
+      else if (ids.includes('medium')) reasoningEffort = 'medium'
+      else if (ids.length > 0) reasoningEffort = ids[ids.length - 1] === 'off' ? (ids[ids.length - 2] ?? 'off') : ids[0]
+    } catch { /* leave the adapter default */ }
+    const current = currentPreset(agent)
+    const previous = typeof state.lastEffortText === 'string' && state.lastEffortText !== text ? state.lastEffortText : ''
+    const prompt = buildHintPrompt(text, { roster: available, groups, current, previous, allowChat })
+    let answer = ''
+    let reasoning = ''
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 20000)
+      try {
+        for await (const chunk of llm.stream({
+          provider: selection.provider,
+          model,
+          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+          messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+          maxTokens: 1024,
+          temperature: 0,
+          signal: controller.signal,
+          purpose: 'tool-budget-mode',
+        })) {
+          if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') answer += chunk.text
+          else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string') reasoning += chunk.text
+          if (chunk?.type === 'finish') break
+        }
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch (error) {
+      warn(`hint judge failed: ${String(error)}`)
+      state.presetJudgeError = `hint judge failed: ${String(error?.message ?? error)}`.slice(0, 140)
+      return undefined
+    }
+    state.presetJudgeCalls = (state.presetJudgeCalls ?? 0) + 1
+    state.presetJudgeChars = (state.presetJudgeChars ?? 0) + prompt.length + answer.length
+    state.lastHintReasoning = reasoning
+    const parsed = parseHintAnswer(answer, { roster: available, groups })
+    state.presetJudgeError = parsed === undefined ? `unparsable answer: ${String(answer).slice(0, 80)}` : undefined
+    return parsed === undefined
+      ? undefined
+      : { ...parsed, reasoning: reasoning.slice(0, 1800), reasoningChars: reasoning.length }
+  }
+
   /**
    * Switch this session's agent preset to the one chosen for its first message.
    *
@@ -1313,7 +1538,75 @@ export function apply(ctx, rawConfig) {
    * recorded in state.preset (and shown by the gate tool) rather than thrown:
    * the message still runs under the preset the session already has.
    */
-  async function applyPreset(agent, state, choice, verdict) {
+  /** Reset the tool plan after a preset rebind: new plugin tree, new catalog. */
+  function replanAfterPreset(agent, state, verdict) {
+    state.key = undefined
+    state.dispose = undefined
+    state.applied = false
+    state.report = undefined
+    state.denySet = undefined
+    state.hiddenNames = undefined
+    state.hiddenTokens = 0
+    state.visible = undefined
+    state.classified = true
+    try {
+      setPlan(agent, verdict.tier, verdict.keep)
+    } catch (error) {
+      warn(`re-plan after preset change failed: ${String(error)}`)
+    }
+  }
+
+  /** The session's current preset from the registry projection, or undefined. */
+  function currentPreset(agent) {
+    try {
+      const service = presetsService()
+      if (service !== null && typeof service.presetForSession === 'function') {
+        const value = service.presetForSession(agent.session)
+        if (typeof value === 'string') return value
+      }
+    } catch { /* fall through */ }
+    return undefined
+  }
+
+  /**
+   * Switch a session that has already started. The registry's `select()` would
+   * refuse this as locked; `recompose()` is the same rebind without that
+   * policy check, so this is only attempted from the pre-send typing hint and
+   * only while no turn is open. The choice is appended to the session log, so
+   * the header label (agentPreset projection) and later restores agree.
+   */
+  async function forcePreset(agent, state, choice, verdict) {
+    const service = presetsService()
+    if (service === null || typeof service.recompose !== 'function') {
+      state.preset = { id: choice.id, why: choice.why, applied: false, error: 'no recompose' }
+      return false
+    }
+    try {
+      const agents = ctx.get?.('agents') ?? null
+      const boundary = typeof agents?.turnBoundaryOf === 'function' ? agents.turnBoundaryOf(agent.session) : undefined
+      if (boundary !== undefined && boundary !== null && boundary.openTurnStartSeq !== null) {
+        state.preset = { id: choice.id, why: choice.why, applied: false, error: 'turn-running' }
+        return false
+      }
+      const landed = await service.recompose(agent.ctx, choice.id)
+      const id = String(landed?.id ?? choice.id)
+      try {
+        agent.session.append('agent-preset/selected', { agentPreset: id })
+      } catch (error) {
+        warn(`preset switch log append failed: ${String(error)}`)
+      }
+      state.preset = { id, why: choice.why, applied: true, forced: true }
+      state.presetWrites = (state.presetWrites ?? 0) + 1
+      replanAfterPreset(agent, state, verdict)
+      return true
+    } catch (error) {
+      const code = String(error?.code ?? error?.message ?? error)
+      state.preset = { id: choice.id, why: choice.why, applied: false, error: code }
+      return false
+    }
+  }
+
+  async function applyPreset(agent, state, choice, verdict, allowForce = false) {
     const service = presetsService()
     if (service === null || service === undefined || typeof service.select !== 'function') {
       state.preset = { id: choice.id, why: choice.why, applied: false, error: 'no agentPresets service' }
@@ -1329,26 +1622,13 @@ export function apply(ctx, rawConfig) {
       const landed = await service.select(agent, choice.id)
       state.preset = { id: String(landed ?? choice.id), why: choice.why, applied: true }
       state.presetWrites = (state.presetWrites ?? 0) + 1
-      // recompose() rebuilt the agent's plugin tree: the restriction registered
-      // on the old scope is gone and the tool catalog is a different one.
-      state.key = undefined
-      state.dispose = undefined
-      state.applied = false
-      state.report = undefined
-      state.denySet = undefined
-      state.hiddenNames = undefined
-      state.hiddenTokens = 0
-      state.visible = undefined
-      // Re-apply this message's plan against the new preset's tool registry.
-      state.classified = true
-      try {
-        setPlan(agent, verdict.tier, verdict.keep)
-      } catch (error) {
-        warn(`re-plan after preset change failed: ${String(error)}`)
-      }
+      replanAfterPreset(agent, state, verdict)
     } catch (error) {
       const code = String(error?.code ?? error?.message ?? error)
       state.preset = { id: choice.id, why: choice.why, applied: false, error: code }
+      if (allowForce && code === 'agent-preset/locked') {
+        await forcePreset(agent, state, choice, verdict)
+      }
     }
   }
 
@@ -1358,19 +1638,86 @@ export function apply(ctx, rawConfig) {
    * splice, so the inbox hook always loses the race — this earlier hint is
    * the only moment a preset can still be chosen for the message.
    */
+  /** Latest hint sequence per session: a slow answer for an older draft is dropped. */
+  const hintSeqBySession = new Map()
+  /** Last judge result per session, served to the UI so the decision is visible. */
+  const hintDecisions = new Map()
+  let hintSeq = 0
+
+  /** Turn the model's group list into the same shape `classify` returns. */
+  function verdictFromGroups(groups) {
+    const keep = new Set((Array.isArray(groups) ? groups : []).filter((g) => config.groupKeys.includes(g)))
+    return { tier: labelFor(keep, config), matched: [...keep], keep, reason: 'model judge' }
+  }
+
   async function presetFromHint(sessionId, text) {
-    if (!autoReasoning || config.autoPreset === false) return { skipped: 'auto-off' }
+    if (!autoReasoning) return { skipped: 'auto-off' }
     const agents = ctx.get?.('agents') ?? null
     const agent = typeof agents?.get === 'function' ? agents.get(sessionId) : undefined
     if (agent === undefined || agent === null) return { skipped: 'no-agent' }
     const state = stateOf(agent)
-    if (state.presetTried === true) return { preset: state.preset, skipped: 'already-decided' }
-    const verdict = classify(text, config, keywords)
-    const choice = choosePreset(text, verdict, ruleEffort(text, config.reasoning.defaultEffort))
-    if (choice === undefined) return { skipped: 'no-choice' }
-    state.presetTried = true
-    await applyPreset(agent, state, choice, verdict)
-    return { preset: state.preset }
+    const seq = ++hintSeq
+    hintSeqBySession.set(sessionId, seq)
+    const decision = await judgeHint(agent, text, state)
+    // The user kept typing while the model answered: this verdict is for an
+    // older draft. A newer hint is on its way and decides instead.
+    if (hintSeqBySession.get(sessionId) !== seq) return { skipped: 'stale' }
+    if (decision === undefined) {
+      hintDecisions.set(sessionId, {
+        at: Date.now(),
+        text: String(text).trim().slice(0, 200),
+        error: state.presetJudgeError ?? 'no decision',
+        reasoning: String(state.lastHintReasoning ?? '').slice(0, 1800),
+        reasoningChars: String(state.lastHintReasoning ?? '').length,
+      })
+      return { skipped: 'no-model', error: state.presetJudgeError }
+    }
+    const normalized = String(text).trim()
+    state.hintDecision = { text: normalized, mode: decision.mode, effort: decision.effort, groups: decision.groups }
+    hintDecisions.set(sessionId, {
+      at: Date.now(),
+      text: normalized.slice(0, 200),
+      mode: decision.mode ?? null,
+      effort: decision.effort ?? null,
+      groups: decision.groups ?? null,
+      reasoning: String(decision.reasoning ?? '').slice(0, 1800),
+      reasoningChars: decision.reasoningChars ?? 0,
+    })
+    const verdict = decision.groups !== undefined ? verdictFromGroups(decision.groups) : classify(text, config, keywords)
+    // 1) reasoning effort — the model's pick lands before the step's header.
+    let effortApplied = false
+    if (decision.effort !== undefined && state.forcedEffort === undefined) {
+      try { await warmEfforts(agent) } catch { /* fail open */ }
+      effortApplied = writeEffort(agent, decision.effort, 'judge')
+      if (effortApplied) state.lastEffortText = normalized
+    }
+    // 2) conversation mode.
+    let presetResult = state.preset
+    if (decision.mode !== undefined && config.autoPreset !== false) {
+      const choice = { id: decision.mode, why: 'model' }
+      const current = currentPreset(agent)
+      if (current === choice.id) {
+        state.preset = { id: choice.id, why: choice.why, applied: true, kept: true }
+      } else {
+        // Before the first turn select() is the sanctioned path; a started
+        // session is locked there, so the hint then tries the idle rebind.
+        // Only this pre-send hint may force — the inbox hook runs too close
+        // to turn/start to rebind the agent safely.
+        await applyPreset(agent, state, choice, verdict, true)
+      }
+      state.presetTried = true
+      presetResult = state.preset
+    }
+    // 3) tools — apply the group plan now, before the turn starts. observe()
+    //    sees the same hint verdict later; setting the plan here is what makes
+    //    the first request's tool table match the model's choice (a plan set
+    //    from the inbox hook is too late for that turn's request header).
+    if (decision.groups !== undefined) {
+      state.topicGroups = new Set(verdict.matched)
+      state.classified = true
+      setPlan(agent, verdict.tier, verdict.keep)
+    }
+    return { preset: presetResult, effort: decision.effort, effortApplied, groups: decision.groups }
   }
 
   /**
@@ -1407,10 +1754,17 @@ export function apply(ctx, rawConfig) {
     //      effort rather than racing it.
     // Doing this the other way round lets a fully exposed tool table go out for
     // one turn, which is exactly the waste this plugin exists to remove.
-    // Classify first: the tool decision also decides the effort floor.
-    const verdict = classify(text, config, keywords)
-    if (state.lastEffortText !== text) {
-      state.lastEffortText = text
+    // The hint judge (small model, pre-send) decided mode / effort / groups
+    // for this message. Use them; the local rules below only cover a message
+    // that was sent before the model answered.
+    const normalizedText = text.trim()
+    const hd = state.hintDecision
+    const hintMatches = hd !== undefined && typeof hd.text === 'string' && hd.text === normalizedText
+    const verdict = hintMatches && Array.isArray(hd.groups)
+      ? verdictFromGroups(hd.groups)
+      : classify(text, config, keywords)
+    if (state.lastEffortText !== normalizedText) {
+      state.lastEffortText = normalizedText
       const rule = ruleEffort(text, config.reasoning.defaultEffort)
       const tier = state.forcedEffort !== undefined
         ? state.forcedEffort
@@ -1425,13 +1779,11 @@ export function apply(ctx, rawConfig) {
         void refineWithJudge(agent, text)
       }
     }
-    // Mode (agent preset): after the reasoning level, before the tool plan.
-    // One attempt per agent — a session's preset is locked after its first turn.
-    if (state.presetTried !== true && autoReasoning && config.autoPreset !== false) {
-      state.presetTried = true
-      const choice = choosePreset(text, verdict, ruleEffort(text, config.reasoning.defaultEffort))
-      if (choice !== undefined) void applyPreset(agent, state, choice, verdict)
-    }
+    // Mode (agent preset) is decided by the model from the typing hint, before
+    // send — this hook runs too close to turn/start to rebind the agent. If no
+    // hint ever arrived (message submitted without a draft pause) the session
+    // simply keeps its current mode.
+    if (state.presetTried !== true) state.presetTried = true
     if (state.mode !== 'auto') return
     state.reason = verdict.reason
     // Track the topic groups of the previous message before overwriting them.
@@ -1602,7 +1954,7 @@ export function apply(ctx, rawConfig) {
                     : `reasoning effort: ${state.effort} (${state.effortSource ?? 'rule'}).`,
               state?.preset === undefined
                 ? ''
-                : `mode: ${state.preset.id} — ${state.preset.applied ? 'switched' : `not switched (${state.preset.error})`}`
+                : `mode: ${state.preset.id} — ${state.preset.applied ? (state.preset.forced ? 'switched mid-session' : 'switched') : `not switched (${state.preset.error})`}`
                   + `${state.preset.why === undefined ? '' : ` · chosen: ${state.preset.why}`}.`,
               config.log
                 ? `events c/i/p/x=${diag.created}/${diag.inbox}/${diag.preStep}/${diag.preExecute}${diag.lastHuman === '' ? '' : ` firstHuman=${JSON.stringify(diag.lastHuman)}`}`
@@ -1777,6 +2129,13 @@ export function apply(ctx, rawConfig) {
     return { auto: autoReasoning, persisted }
   }
 
+  /** Flip the separate "allow chat mode" switch. */
+  function setAllowChat(next) {
+    allowChat = next === true
+    const persisted = writeAllowChatPreference(allowChat)
+    return { allowChat, persisted }
+  }
+
   try {
     ctx.inject(['webServer'], (scoped) => {
       scoped.effect(() => scoped.webServer.register({
@@ -1791,7 +2150,17 @@ export function apply(ctx, rawConfig) {
           }
           try {
             if (req.method === 'GET' || req.method === 'HEAD') {
-              send(200, { auto: autoReasoning, mode: config.reasoning.mode })
+              let sessionId = ''
+              try {
+                sessionId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('sessionId') ?? ''
+              } catch { /* ignore a malformed url */ }
+              send(200, {
+                auto: autoReasoning,
+                allowChat,
+                mode: config.reasoning.mode,
+                decision: sessionId === '' ? null : (hintDecisions.get(sessionId) ?? null),
+                priority: JUDGE_PRIORITY,
+              })
               return
             }
             if (req.method !== 'POST') {
@@ -1813,6 +2182,11 @@ export function apply(ctx, rawConfig) {
             }
             if (typeof body?.auto === 'boolean') {
               const result = setAutoReasoning(body.auto)
+              send(result.persisted ? 200 : 500, result)
+              return
+            }
+            if (typeof body?.allowChat === 'boolean') {
+              const result = setAllowChat(body.allowChat)
               send(result.persisted ? 200 : 500, result)
               return
             }
@@ -1950,7 +2324,10 @@ export const __testing = {
   estimateTokens,
   looksToolFree,
   ruleEffort,
-  choosePreset,
+  buildHintPrompt,
+  parseHintAnswer,
+  readAllowChatPreference,
+  writeAllowChatPreference,
   pickEffort,
   effortWithToolFloor,
   TIER_ORDER,

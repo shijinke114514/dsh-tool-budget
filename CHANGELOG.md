@@ -1,5 +1,82 @@
 # 变更记录
 
+## v0.8.0 — 2026-12-19
+
+- **左栏恢复 2×3 等宽按钮格**：`grid-template-columns:repeat(2,minmax(0,1fr)); grid-auto-rows:28px; gap:6px`；6 个控件正好 2 列 × 3 行，不出现滚动条；以后新增控件自动换行，超出才滚动。恢复统一按钮外观（等宽 ~105×28、圆角 8、1px 边框、12px 字）。
+- **滚动条美化**：6px 宽、圆角 999px、带 1px 透明边（`background-clip:padding-box` 让滑块更细更靠中）、轨道透明且上下留 2px；默认 `--dsw-alias-scrollbar-bg-l2` 半透明、hover 用 `--dsw-alias-scrollbar-hover-l2` 变深；同时设 `scrollbar-width:thin` / `scrollbar-color` 兜底。
+- 中线保留 `_tools` 的 `border-right`（真实列边界）；卡片仍 140px 固定高、右侧 84px 滚动文本区；权限菜单/判定面板定位不受影响。
+- **简介重写 + 首个公开发布 v0.8.0**：README / package description / locale 中英文 / 市场条目与文案全部改成「小模型先推理再决定（模式 / 等级 / 工具组）+ 判定可视化 + 聊天模式默认屏蔽 + 新输入框两栏 UI」；附同任务 A/B 实测：prompt token −58%、费用约 −90%。发布到 GitHub（v0.8.0 tag + Release + tarball）并更新插件市场 PR #22925。
+
+## v0.7.9 — 2026-12-19
+
+- **左栏改回单列竖排，控件恢复原生大小/样式**：移除统一 button 外观规则和 `.tb-row2` 的紧凑胶囊（回到原生 `+` 32 圆钮、`完全权限`/`AI 控制电脑` 原生样式、`自动推理/聊天模式/判定` 原来的 28 高 `.tb-auto` 样式）；`_tools` 改成 `display:flex; flex-direction:column; align-items:flex-start; gap:6px; overflow-y:auto`——6 个控件约 202px 高 > 左栏 122px，出现 5px 滚动条可上下滚（正好能看滚动）。列宽 `auto`，右栏 `minmax(0,1fr)` 拿剩余宽度。
+- **中线歪了修好**：原来 `_card::after{left:50%}` 在两列宽度不等（224px vs 剩余）时不是真边界。现在删掉 `::after`，改成 `_tools` 自己的 `border-right:1px`（+gap 20px），永远画在左边框实边界。
+
+## v0.7.8 — 2026-12-19
+
+- **左栏改成两列按钮，右栏吃掉剩余宽度**：卡片 `grid-template-columns:[224px] minmax(0,1fr)`；`_tools` 内部 `grid-template-columns:repeat(2, minmax(0,1fr))`（每颗按钮约 104px 宽、28px 高、等大），多余按钮自动换行、左栏上下滚动；输入区从原来的半宽变成剩余全部宽度（约 500px），固定 84px 高、文字多时上下滚动，卡片总高仍 140px。
+
+## v0.7.7 — 2026-12-19
+
+- **修复权限菜单（完全权限 / 工作区内修改 / 仅可查看）被挤到窗口右上角**：根因是左栏展平 CSS 里 `span[class$="_root"]{display:contents}` 误伤了 `Menu` 原语自己的锚点 span（它就是 `..._root`），没有盒子后 CSS anchor positioning 失效。现在 `_root` span 不再被展平（只展平 `[data-plugin]` / `[data-slot-item]` / `[data-slot="conversation.input.left"]` / `_modes` / `.dwmc-host` 这些 div），它作为 grid 项保留盒子并撑满格子；实测「访问模式」菜单重新浮在「完全权限」按钮正上方。
+- 顺带记录：`_tools` 里不要对 `span[_root]` 做 `display:contents`（Menu 锚点）。
+
+## v0.7.6 — 2026-12-19
+
+- **判定面板被裁切修好**：左栏改成 `overflow-y:auto` 后，之前 `position:absolute` 的判定面板会被滚动容器切掉。现在判定面板用 `ReactDOM.createPortal(panel, document.body)` 渲染，`position:fixed`，位置按判定按钮的 `getBoundingClientRect()` 计算：`bottom = innerHeight - rect.top + 8`（浮在按钮上方）、`left` 夹在视口内、宽 `min(380, vw-16)`、z-index 2147483000；不再受左栏滚动裁切。点外面 / Esc / 窗口 resize 自动关闭。
+- 实测：新会话草稿「帮我查一下今天北京的天气。」→ 面板完整显示（模式 standard / 等级 low / 工具组 search / 98 字思考原文 / 优先级 6 条）。
+
+## v0.7.5 — 2026-12-19
+
+- **左栏改成可上下滚动的按钮架**：`_tools` 变成 `display:grid; grid-template-columns:repeat(auto-fill,minmax(104px,1fr)); grid-auto-rows:28px; gap:6px; align-content:start; overflow-y:auto`；把槽位包装（`[data-plugin]` / `[data-slot-item]` / `[data-slot=…left]` / `_modes` / `.dwmc-host` / `span._root` / `.tb-row2`）全部 `display:contents`，每颗按钮成为格项，自动换行排布，新增按钮也自动进格，多了就垂直滚动（5px 细滚动条）。
+- **所有按钮统一造型**：等宽 1fr 格、高 28、圆角 8、1px 边框、背景层 2、12px 字、居中、hover；判定标签省略号截断。
+- **整张卡片固定高度 140px**（`grid-template-rows:84px 32px` + padding 8/10 + row-gap 6）：右栏输入区 84px 固定高、`overflow-y:auto` 垂直滚动，文字再多卡片也不变高；trailing 固定 32px 行。实测粘贴 14 行草稿后卡片高度不变、右侧出现滚动条。
+
+## v0.7.4 — 2026-12-19
+
+- **输入框卡片改成左右两栏，中间竖线分隔**：左半边是各种按钮（`+ / 完全权限 / AI 控制电脑` 一行，`自动推理 / 聊天模式 / 判定` 一行），右半边上方是输入框、下方是 trailing 控件（模型 / 上下文 / 麦克风 / 发送）。
+- 纯 CSS 实现（`:has(.tb-row2)` 限定只在我们的布局在场时生效）：`_card` → `display:grid; grid-template-columns:1fr 1fr`；`_row` → `display:contents`（让 `_tools` / `_trailing` 变成网格项）；`_tools` 左列跨两行 `flex-wrap:wrap`；`_scroll`（编辑区）右列第一行；`_trailing` 右列第二行 `margin-left:0; justify-content:flex-end`；`_card::after` 画中线。`.
+- 探测过真实 DOM（`_card > _overlayAnchor(absolute) + _scroll(输入) + _row > _tools + _trailing`）后写的选择器。
+
+## v0.7.3 — 2026-12-19
+
+- **第二行压扁**：`.tb-row2` 高度 18px（原按钮 28px），字号 12px、内边距 4px、开关胶囊 18×10、圆点 6px，`margin-top:-4px`；工具栏 `row-gap:0`；该卡片有我们的行时 `.row` 的上下 padding 收到 2/4，`.card` 的 gap 从 12 收到 4。整体输入框更矮。
+
+## v0.7.2 — 2026-12-19
+
+- **输入框工具栏两行布局**：第一行 `+ / 完全权限 / AI 控制电脑 / 自动推理`；第二行左对齐放 `聊天模式` 开关和 `判定 …` 标签。实现：`ChatAndDecision` 一个 occupant 渲染两者，外层 `.tb-row2{flex:0 0 100%}`；注入 `div[class$="_tools"]:has(.tb-row2){flex-wrap:wrap;row-gap:2px}` 让工具栏换行（先探测了真实 DOM：`.tools` 默认 `flex-wrap:nowrap`，插槽 occupant 外面是 `display:contents` 包装）。
+- 拆开组件：`AutoReasoningSwitch` 只渲染「自动推理」；`ChatAndDecision` 负责「聊天模式」开关 + 判定标签/面板（每 2 秒轮询 GET `?sessionId=`）。
+
+## v0.7.1 — 2026-12-19
+
+- **判定可视化**：输入框工具栏「聊天模式」右边新增「判定 …」标签（`判定 标准 · medium ▸`），点开显示最近一次小模型判定：模式 / 推理等级 / 工具组、模型思考（`reasoning-delta` 的累计字数与原文）、判定优先级（prompt 指引顺序）、失败原因。宿主 `hintDecisions` 按 session 记录最近一次结果，`GET /tool-budget/auto?sessionId=…` 返回 `{decision, priority}`；客户端每 2 秒刷新。
+- hint judge 现在同时捕获 `reasoning-delta`（`reasoning` 截断 1800 字 + `reasoningChars`）。实测「帮我把桌面上那个报表整理成一个 Excel。」→ `standard / medium / desktop + office`，思考 161 字。
+
+## v0.7.0 — 2026-12-19
+
+- **三项判定全部交给小模型，且先推理再决定**：会话模式、推理等级、工具组现在共用**一次** hint judge 调用——客户端打字停顿 350ms 后发 `{sessionId, text}`，宿主让 `deepseek-flash` 先思考（`reasoningEffort: low`、`maxTokens: 1024`、超时 20s），再输出一行 JSON：`{"mode":"standard","effort":"medium","groups":["search","desktop"]}`。prompt 里有实时的模式表、各组标题、当前模式与上一条消息。
+- 推理等级与工具组从「规则为主」改为「模型结果优先」：hint 的结果在发送前就写入（`agent.model.select` / `observe()` 按同 text 套 `setPlan`）；本地规则只在 hint 没赶上（粘贴立刻回车）或模型输出不合法时兜底。修复了旧 `askJudge` 没传 `reasoningEffort` 导致空回复的问题。
+- **聊天模式默认屏蔽**：给模型的模式表里不含 `chat`（chat 只有 web 搜索两个工具）。输入框工具栏在「自动推理」旁边新增**独立开关「聊天模式」**（`allowChat`，默认关）：开=模型可以选 chat，关=屏蔽；`/tool-budget/auto` 的 GET/POST 同步支持 `allowChat`。`chat` 不再是一个关键词判定，而是受限选项。
+- **工具组计划必须在发送前设好**：实测在 `observe()`（收件箱插入）里才 `setPlan` 对当轮请求太晚（request header 仍是全量 63 个工具）；hint judge 返回后立刻 `setPlan`，首条请求的 `request/header tools` 才变成模型选的组（例：60→50，仅保留 `search`）。
+- `autoReasoning` 关掉时仍不自动决定任何东西；`config.autoPreset: false` 只关闭模式自动选择（等级/工具组照常由模型决定）。
+- 测试重写（`test/preset.test.mjs`：prompt/JSON 解析、一次调用三项落地、聊天开关、聊天被屏蔽时选 chat 无效、recompose 中途切换、迟到答案丢弃、乱答不切换）；四个测试套件全过。
+- README 的会话模式一节重写为「小模型先推理再决定」。
+
+## v0.6.2 — 2026-12-19
+
+- **会话模式改由小模型判定**（与推理等级的小模型判定同一路子）：prompt 包含 `agentPresets.list()` 给出的当前模式表（id / 名字 / 描述）、当前会话模式、上一条用户消息和新消息；让模型按「这个任务实际需要做什么」输出一个 preset id（只输出 id）。**删除了全部关键词正则表**——以前的「low effort + 没命中工具组 → chat」把「现在帮我把B站整好」「把他的驱动回退到上一个正常的版本」「你帮我操作一下吧」判成聊天模式（只有 web 搜索工具，什么都干不了）。
+- 小模型调用显式传 `reasoningEffort` = 该模型声明的最低档（deepseek-flash 为 `off`）+ `maxTokens: 16`。否则推理模型会把小预算花在思考上、返回空（实测 0.38 s 空回复）。
+- 模型不可用 / 超时 8 s / 答案不是已知 id → 这次不切换、保持当前模式（不回退到关键词猜测）。迟到的模型答案（用户已改草稿）按每会话序号丢弃。
+- 实测：同一会话「你知道什么是 MVCC 吗？」→ 模型答 `chat`，该轮 `request/header.tools` 2 个；同会话「现在帮我把B站整好。」→ 模型答 `standard`，`recompose` 切到标准模式，下一轮 `request/header.tools` 41 个。
+- README 的「会话模式」一节重写。
+
+## v0.6.1 — 2026-12-19
+
+- **已开始的会话也能在发送前按新消息切换模式。** `agentPresets.select()` 在第一轮之后返回 `agent-preset/locked`；打字提示时如果当前 preset 与这条消息选的不同，改用注册表的 `recompose(agent.ctx, id)` 重新装配 Agent，并往会话日志追加 `agent-preset/selected`（header 标签与以后恢复都读它）。只在没有打开回合时做，且只在打字提示里尝试（inbox 钩子离 turn/start 太近，不尝试）。
+- 读取当前 preset 走 `agentPresets.presetForSession(agent.session)`（header + 最新 `agent-preset/selected`）。
+- 代价写在 README：切换会换系统提示词与工具表 → 此前请求的前缀缓存失效。粘贴后立刻回车可能赶不上提示 → 这一条不切换。
+- 验证：同一会话第 1 条聊天问题 → 聊天模式（该轮 tools 2 个）；第 2 条「给 DSH 写插件」→ 打字提示后日志 `seq22 agent-preset/selected cordis` 在 `turn2 seq25` 之前，该轮 `request/header tools` 41 个。
+
 ## v0.6.0 — 2026-12-19
 
 按第一条消息自动选择会话模式（agent preset）：标准模式 / 聊天模式 / PTC 模式 / 极简模式 / 创造模式 / OPS (PTC)。执行的顺序是 **推理等级 → 会话模式 → 工具可见性**。
